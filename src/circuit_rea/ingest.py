@@ -249,22 +249,40 @@ class ManufacturingPackage:
     #: Which archive each extracted directory came from, so a caller can read a sibling
     #: file (the flying-probe report) from *the archive it actually belongs to*.
     archive_map: dict[Path, Path] = field(default_factory=dict)
-    #: Scratch directories this package owns; removed by :meth:`close` (and by the
-    #: finalizer registered at construction, if the caller never closes it).
+    #: Scratch directories this package owns; removed by :meth:`close`.
     temp_dirs: list[Path] = field(default_factory=list)
+    #: Live finalizers for ``temp_dirs``.  A ``weakref.finalize`` object removes itself from
+    #: the registry as soon as it is garbage-collected, so it must be kept referenced here
+    #: for the cleanup to run at all.
+    _finalizers: list[Any] = field(default_factory=list, init=False, repr=False)
 
     def __post_init__(self) -> None:
-        # ``weakref.finalize`` is used instead of ``__del__`` so cleanup still happens
-        # when the package is garbage-collected inside a test that never closes it.
+        self._register_finalizers()
+
+    def _register_finalizers(self) -> None:
+        """Ensure scratch directories are removed even if ``close()`` is never called.
+
+        ``weakref.finalize`` is used rather than ``__del__`` so the cleanup also runs when a
+        caller drops the package inside a test that never closes it.  The finalizer objects
+        must be retained on the instance — an unheld ``finalize`` is collected immediately
+        and would silently never fire — and they are registered *after* the archive walk,
+        because that walk is what fills ``temp_dirs``.
+        """
         import weakref
 
-        for directory in self.temp_dirs:
-            weakref.finalize(self, _remove_tree, directory)
+        for finalizer in self._finalizers:
+            finalizer.detach()
+        self._finalizers = [
+            weakref.finalize(self, _remove_tree, directory) for directory in self.temp_dirs
+        ]
 
     def close(self) -> None:
         """Delete any scratch directories this package extracted into."""
         while self.temp_dirs:
             _remove_tree(self.temp_dirs.pop())
+        for finalizer in self._finalizers:
+            finalizer.detach()
+        self._finalizers = []
 
     def __enter__(self) -> "ManufacturingPackage":
         return self
@@ -1058,6 +1076,8 @@ def discover_package(
         # Record the scratch roots for inspection; ``close()`` still removes them.
         package.metadata["keep_temp"] = True
         package.metadata["temp_dirs"] = [str(item).replace("\\", "/") for item in package.temp_dirs]
+    # Register cleanup only now: the archive walk above is what populates ``temp_dirs``.
+    package._register_finalizers()
     return package
 
 

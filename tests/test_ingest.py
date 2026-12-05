@@ -511,6 +511,30 @@ class TestRealPackage:
         package.close()
         assert not any(item.exists() for item in directories)
 
+    def test_dropping_the_package_also_cleans_up(self) -> None:
+        """A caller that forgets ``close()`` must still leave no scratch behind.
+
+        The cleanup is a ``weakref.finalize`` retained on the instance; an unheld finalizer
+        is garbage-collected immediately and would silently never run, so this pins both the
+        registration and the retention.
+        """
+        import gc
+        import tempfile
+
+        before = {item.name for item in Path(tempfile.gettempdir()).glob("circuit-rea-*")}
+        package = discover_package(REAL_EXPORT)
+        created = {
+            item.name for item in Path(tempfile.gettempdir()).glob("circuit-rea-*")
+        } - before
+        assert created
+        assert package._finalizers and all(item.alive for item in package._finalizers)
+        del package
+        gc.collect()
+        remaining = {
+            item.name for item in Path(tempfile.gettempdir()).glob("circuit-rea-*")
+        } - before
+        assert not remaining
+
     def test_no_warnings_on_real_package(self) -> None:
         package = discover_package(REAL_EXPORT)
         assert package.warnings == []
