@@ -20,10 +20,29 @@
 
 ## 路线图
 
-- [ ] 接入 `eda-core` 共享底座（CLI 封装、网表比对引擎、Gerber 几何引擎）
+- [x] 接入 `eda-core` 共享底座（CLI 封装、网表比对引擎、Gerber 几何引擎）
 - [ ] MVP：1 块 OSHWHub 开源双层板跑通 `生产包 → 物理网表 → F1` + 交互式铜皮网络高亮查看页
 - [ ] CLI 自动重建分模块 `.eprj3` 原理图 + 100% 网表等价校验
 - [ ] 多模型评测与 ≥ 3 个可运行完整验收样例
+
+## 共享底座接入
+
+本项目复用 `eda-core`（本地同级目录 `../eda-core`）的以下能力，开发期为可编辑依赖：
+
+| 用途 | 来源 |
+| :--- | :--- |
+| 生产包 Gerber / 钻孔解析为 mm 制 `shapely` 几何 | `eda_core.geometry.parse_gerber` / `parse_excellon` |
+| 物理铜皮连通性（同层相交 + 电镀孔打通顶底层） | `eda_core.geometry.extract_copper_nets` |
+| 板框中心线、叠图渲染与孔心偏差 | `eda_core.geometry.centerline_outline` / `render_overlay_png` |
+| 标准化网表模型与引脚–网络对 **F1** | `eda_core.netlist.*` |
+| 无头打开 `.eprj3` 导出真实网表（基准真值） | `eda_core.netlist.export_netlist_from_project` |
+
+安装：
+
+```powershell
+cd e:\geminiworker\eda-core; python -m pip install -e ".[dev]"
+cd e:\geminiworker\circuit-rea; python -m pip install -e ".[dev]"
+```
 
 ## 开源协议
 
