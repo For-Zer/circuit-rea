@@ -386,8 +386,13 @@ class TestDiscovery:
         assert package.first(LayerRole.TOP_COPPER) is not None
         assert len(package.placements) == 8
 
-    def test_duplicate_layers_across_archives_are_counted_once(self, tmp_path: Path) -> None:
-        """Two zips carrying identical layers must not double the layer inventory."""
+    def test_multiple_archives_are_kept_as_separate_geometry_sets(self, tmp_path: Path) -> None:
+        """Identically named layers in two zips must stay distinguishable.
+
+        Collapsing them by name would silently keep whichever archive was walked first,
+        and a renamed copy of a *different* board would then be analysed as if it were the
+        real one.  Each archive is its own candidate geometry set instead.
+        """
         root = tmp_path / "dup"
         root.mkdir()
         for archive_name in ("gerber.zip", "copy-gerber.zip"):
@@ -396,8 +401,8 @@ class TestDiscovery:
                 zf.writestr("Gerber_BoardOutlineLayer.GKO", GERBER_OUTLINE)
         (root / "CPL.csv").write_text(CPL_CSV, encoding="utf-8")
         package = discover_package(root)
-        top_files = package.by_role(LayerRole.TOP_COPPER)
-        assert len(top_files) == 1
+        assert len(package.by_role(LayerRole.TOP_COPPER)) == 2
+        assert len(package.geometry_packages()) == 2
 
     def test_missing_package_directory_raises(self, tmp_path: Path) -> None:
         with pytest.raises(PackageIngestError, match="does not exist"):
@@ -472,11 +477,15 @@ class TestRealPackage:
         assert r1.footprint == "R0402"
         assert r1.manufacturer_part == "0402WGF1001TCE"
 
-    def test_duplicate_gerber_zips_are_collapsed(self) -> None:
-        """The real export ships three zips with the same layers; count them once."""
+    def test_three_gerber_zips_are_distinct_geometry_sets(self) -> None:
+        """The real export ships three zips; two are the same board, one a test board."""
         package = discover_package(REAL_EXPORT)
-        assert len(package.by_role(LayerRole.TOP_COPPER)) == 1
-        assert len(package.by_role(LayerRole.OUTLINE)) == 1
+        sets = package.geometry_packages()
+        assert len(sets) == 3
+        chosen = package.pick_geometry_package()
+        assert chosen[0] is not None
+        # The chosen set must be one that contains the placements.
+        assert package._containment_score(chosen[2]) == len(package.placements)
 
     def test_no_warnings_on_real_package(self) -> None:
         package = discover_package(REAL_EXPORT)

@@ -267,6 +267,91 @@ class ManufacturingPackage:
     def designators(self) -> set[str]:
         return {placement.designator for placement in self.placements}
 
+    def geometry_packages(self) -> list[dict[str, Any]]:
+        """Group the Gerber/drill files by their containing directory.
+
+        Exporters frequently ship several complete geometry sets side by side (a plain
+        export plus renamed copies, possibly of a *different* board), and the file names
+        repeat across them.  Each directory is therefore one candidate geometry package,
+        returned top-copper-last so the caller can try them all.
+        """
+        groups: dict[Path, list[PackageFile]] = {}
+        for item in self.files:
+            if item.kind not in {"gerber", "drill"}:
+                continue
+            groups.setdefault(item.path.parent, []).append(item)
+
+        packages: list[dict[str, Any]] = []
+        for directory, members in sorted(groups.items(), key=lambda kv: str(kv[0])):
+            top = next((m for m in members if m.role is LayerRole.TOP_COPPER), None)
+            bottom = next((m for m in members if m.role is LayerRole.BOTTOM_COPPER), None)
+            outline = next((m for m in members if m.role is LayerRole.OUTLINE), None)
+            if top is None and outline is None:
+                continue
+            packages.append(
+                {
+                    "directory": directory,
+                    "top_copper": top.path if top else None,
+                    "bottom_copper": bottom.path if bottom else None,
+                    "outline": outline.path if outline else None,
+                    "drills": [m for m in members if m.role.is_drill],
+                    "files": members,
+                }
+            )
+        return packages
+
+    def pick_geometry_package(self) -> tuple[Path, Path | None, Path | None]:
+        """Choose the geometry set whose extent best contains the placements.
+
+        A renamed copy of a *different* board is a real hazard: it has the same file names
+        and a plausible outline, but the placements fall outside it.  The chosen set is the
+        one whose outline contains the most placement points, with directory order as the
+        tie-break.  Returns ``(top_copper, bottom_copper, outline)``.
+        """
+        candidates = self.geometry_packages()
+        if not candidates:
+            raise PackageIngestError(f"package {self.root} has no Gerber geometry")
+        if len(candidates) == 1 or not self.placements:
+            chosen = candidates[0]
+            return (
+                chosen["top_copper"],
+                chosen["bottom_copper"],
+                chosen["outline"],
+            )
+
+        best_score = -1
+        best = candidates[0]
+        for candidate in candidates:
+            score = self._containment_score(candidate["outline"])
+            if score > best_score:
+                best_score = score
+                best = candidate
+        return (best["top_copper"], best["bottom_copper"], best["outline"])
+
+    def _containment_score(self, outline_path: Path | None) -> int:
+        """How many placements fall inside ``outline_path``'s bounding box."""
+        if outline_path is None:
+            return -1
+        from eda_core.geometry.gerber_parser import parse_gerber_file
+
+        layer = parse_gerber_file(outline_path)
+        outline = layer.centerline_outline() or layer.outline_polygon()
+        if outline is None or outline.is_empty:
+            return -1
+        minx, miny, maxx, maxy = outline.bounds
+        score = 0
+        for placement in self.placements:
+            if minx <= placement.mid_x <= maxx and miny <= placement.mid_y <= maxy:
+                score += 1
+        return score
+
+    def all_geometry_packages(self) -> list[tuple[Path | None, Path | None, Path | None]]:
+        """Every candidate geometry set as ``(top, bottom, outline)`` tuples."""
+        return [
+            (item["top_copper"], item["bottom_copper"], item["outline"])
+            for item in self.geometry_packages()
+        ]
+
     def bom_lookup(self) -> dict[str, BomEntry]:
         return {entry.designator: entry for entry in self.bom}
 
@@ -752,27 +837,19 @@ _GEOMETRY_SUFFIXES = frozenset(
 
 
 def _package_files(root: Path, *, seen_archives: set[Path] | None = None) -> Iterator[Path]:
-    """Yield package file candidates, descending into archive members.
+    """Yield every candidate file, descending once into each archive.
 
     Exporters commonly hand over a folder with the geometry *inside* a zip
     (``gerber.zip``) while the BOM/CPL sit beside it as loose files, so archives are
-    recognized as package containers rather than skipped.  Archive members are extracted
-    next to the archive into ``<stem>_unpacked/`` and then treated like ordinary files.
+    recognized as package containers rather than skipped.
 
-    Several archives in one folder frequently carry the *same* layer set (a plain export
-    and one or two renamed copies).  A file is therefore yielded at most once per
-    ``name``.  Content hashing cannot be the key: the copies differ in their ``G04``
-    generator timestamp comments while describing the same board, so their hashes
-    diverge.  The first occurrence wins, which is the deterministic reading of
-    "one board in this package".
+    Files are **not** de-duplicated by name across archives.  Two archives may carry
+    identically named layers describing *different* boards (a plain export and a renamed
+    copy of a test board), and only the placement-alignment step can tell them apart.
+    Collapsing them by name would silently keep whichever archive was walked first.
     """
     seen_archives = set() if seen_archives is None else seen_archives
-    seen: dict[str, Path] = {}
     for path in _iter_package_candidates(root, seen_archives):
-        key = path.name.lower()
-        if key in seen:
-            continue
-        seen[key] = path
         yield path
 
 
