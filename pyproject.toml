@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "circuit-rea"
+version = "0.1.0"
+description = "Evidence-driven circuit reverse-engineering from manufacturing files (Gerber/Drill/BOM/CPL) to editable JLCEDA .eprj3 schematics."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
