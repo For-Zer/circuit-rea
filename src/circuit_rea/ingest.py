@@ -22,6 +22,8 @@ from __future__ import annotations
 import csv
 import io
 import re
+import shutil
+import tempfile
 import zipfile
 from dataclasses import dataclass, field
 from enum import Enum
@@ -244,6 +246,31 @@ class ManufacturingPackage:
     placements: list[PlacementEntry] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    #: Which archive each extracted directory came from, so a caller can read a sibling
+    #: file (the flying-probe report) from *the archive it actually belongs to*.
+    archive_map: dict[Path, Path] = field(default_factory=dict)
+    #: Scratch directories this package owns; removed by :meth:`close` (and by the
+    #: finalizer registered at construction, if the caller never closes it).
+    temp_dirs: list[Path] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        # ``weakref.finalize`` is used instead of ``__del__`` so cleanup still happens
+        # when the package is garbage-collected inside a test that never closes it.
+        import weakref
+
+        for directory in self.temp_dirs:
+            weakref.finalize(self, _remove_tree, directory)
+
+    def close(self) -> None:
+        """Delete any scratch directories this package extracted into."""
+        while self.temp_dirs:
+            _remove_tree(self.temp_dirs.pop())
+
+    def __enter__(self) -> "ManufacturingPackage":
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
 
     def by_role(self, role: LayerRole) -> list[PackageFile]:
         return [item for item in self.files if item.role is role]
@@ -868,12 +895,32 @@ _GEOMETRY_SUFFIXES = frozenset(
 )
 
 
-def _package_files(root: Path, *, seen_archives: set[Path] | None = None) -> Iterator[Path]:
+def _remove_tree(path: Path) -> None:
+    """Best-effort recursive delete of a scratch directory."""
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except OSError:  # pragma: no cover - defensive only
+        pass
+
+
+def _package_files(
+    root: Path,
+    *,
+    temp_dirs: list[Path],
+    archive_map: dict[Path, Path],
+    seen_archives: set[Path] | None = None,
+) -> Iterator[Path]:
     """Yield every candidate file, descending once into each archive.
 
     Exporters commonly hand over a folder with the geometry *inside* a zip
     (``gerber.zip``) while the BOM/CPL sit beside it as loose files, so archives are
     recognized as package containers rather than skipped.
+
+    Archives are extracted into a **scratch directory**, never beside themselves: a
+    production package is frequently a read-only drop from a fab, and writing ``gerber/``
+    next to ``gerber.zip`` would mutate the user's input.  ``temp_dirs`` collects the
+    scratch roots so the package can remove them again, and ``archive_map`` remembers
+    which archive produced each extraction directory.
 
     Files are **not** de-duplicated by name across archives.  Two archives may carry
     identically named layers describing *different* boards (a plain export and a renamed
@@ -881,11 +928,19 @@ def _package_files(root: Path, *, seen_archives: set[Path] | None = None) -> Ite
     Collapsing them by name would silently keep whichever archive was walked first.
     """
     seen_archives = set() if seen_archives is None else seen_archives
-    for path in _iter_package_candidates(root, seen_archives):
+    for path in _iter_package_candidates(
+        root, seen_archives, temp_dirs=temp_dirs, archive_map=archive_map
+    ):
         yield path
 
 
-def _iter_package_candidates(root: Path, seen_archives: set[Path]) -> Iterator[Path]:
+def _iter_package_candidates(
+    root: Path,
+    seen_archives: set[Path],
+    *,
+    temp_dirs: list[Path],
+    archive_map: dict[Path, Path],
+) -> Iterator[Path]:
     """Walk ``root``, descending once into each archive, skipping non-geometry assets."""
     for path in sorted(root.rglob("*")):
         if not path.is_file():
@@ -896,33 +951,56 @@ def _iter_package_candidates(root: Path, seen_archives: set[Path]) -> Iterator[P
             if resolved in seen_archives:
                 continue
             seen_archives.add(resolved)
-            yield from _iter_package_candidates(_unpack_zip(path), seen_archives)
+            extracted = _unpack_zip(path, temp_dirs=temp_dirs)
+            archive_map[extracted] = path
+            yield from _iter_package_candidates(
+                extracted,
+                seen_archives,
+                temp_dirs=temp_dirs,
+                archive_map=archive_map,
+            )
             continue
         if suffix in {".7z", ".rar", ".png", ".jpg", ".pdf", ".step", ".stp"}:
             continue
         yield path
 
 
-def discover_package(root: str | Path, *, max_file_bytes: int = 40_000_000) -> ManufacturingPackage:
+def discover_package(
+    root: str | Path,
+    *,
+    max_file_bytes: int = 40_000_000,
+    keep_temp: bool = False,
+) -> ManufacturingPackage:
     """Classify and parse every file in a manufacturing package directory.
 
     Never fails on an unreadable or unknown file: those land in ``warnings`` so a
     partially-complete package still yields whatever geometry and tables it does have.
+    Archives are unpacked into a scratch directory, so ``root`` itself is only ever read.
     """
     root_path = Path(root)
     if not root_path.exists():
         raise PackageIngestError(f"package directory does not exist: {root_path}")
+    temp_dirs: list[Path] = []
+    archive_map: dict[Path, Path] = {}
     if root_path.is_file():
-        # A single zip is a package too: unpack it next to itself.
+        # A single zip is a package too: unpack it into scratch space.
         if root_path.suffix.lower() != ".zip":
             raise PackageIngestError(f"not a package directory or zip: {root_path}")
-        root_path = _unpack_zip(root_path)
+        extracted = _unpack_zip(root_path, temp_dirs=temp_dirs)
+        archive_map[extracted] = root_path
+        root_path = extracted
 
-    package = ManufacturingPackage(root=root_path)
+    package = ManufacturingPackage(
+        root=root_path,
+        archive_map=archive_map,
+        temp_dirs=temp_dirs,
+    )
     bom_candidates: list[tuple[PackageFile, list[list[str]]]] = []
     cpl_candidates: list[tuple[PackageFile, list[list[str]]]] = []
 
-    for path in _package_files(root_path):
+    for path in _package_files(
+        root_path, temp_dirs=temp_dirs, archive_map=archive_map
+    ):
         if path.stat().st_size > max_file_bytes:
             package.warnings.append(f"skipped oversized file {path.name}")
             continue
@@ -976,21 +1054,29 @@ def discover_package(root: str | Path, *, max_file_bytes: int = 40_000_000) -> M
         for role in LayerRole
         if any(item.role is role for item in package.files)
     }
+    if keep_temp:
+        # Record the scratch roots for inspection; ``close()`` still removes them.
+        package.metadata["keep_temp"] = True
+        package.metadata["temp_dirs"] = [str(item).replace("\\", "/") for item in package.temp_dirs]
     return package
 
 
-def _unpack_zip(archive_path: Path) -> Path:
-    """Extract a package zip into a sibling directory and return that directory."""
-    target = archive_path.with_suffix("")
-    if target.exists() and any(target.iterdir()):
-        return target
-    target.mkdir(parents=True, exist_ok=True)
+def _unpack_zip(archive_path: Path, *, temp_dirs: list[Path]) -> Path:
+    """Extract a package zip into a fresh scratch directory and return that directory.
+
+    The target is created under ``tempfile.mkdtemp()`` rather than beside the archive:
+    a production package is an input, and writing ``<archive>/`` next to it would mutate
+    whatever directory the user pointed ``--prod-dir`` at (often read-only).
+    """
+    target = Path(tempfile.mkdtemp(prefix="circuit-rea-"))
+    # Register the root immediately so a failed extraction still gets cleaned up.
+    temp_dirs.append(target)
     with zipfile.ZipFile(archive_path) as archive:
         for member in archive.infolist():
             if member.is_dir():
                 continue
             # Guard against path traversal from untrusted archives.
-            name = Path(member.filename)
+            name = Path(member.filename.replace("\\", "/"))
             if name.is_absolute() or ".." in name.parts:
                 continue
             destination = target / name

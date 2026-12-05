@@ -7,7 +7,12 @@ Typical use on a real package::
         --out output/555 \
         --truth-eprj3 C:/Users/Admin/Documents/LCEDA-Pro/projects/呼吸灯板-555/呼吸灯板-555.eprj3
 
-It writes a JSON report (alignment, both netlists, F1 against the schematic, warnings) and a
+The reported netlist is always reconstructed from **copper geometry**, so the same command
+works on a package exported by any EDA tool.  JLCEDA's ``FlyingProbeTesting.json`` is used
+as an independent cross-check only (``--probe cross-check``, the default); pass
+``--probe ignore`` to measure the geometric path with no side data at all.
+
+It writes a JSON report (alignment, netlist, F1 against the schematic, warnings) and a
 single-file interactive HTML viewer, and exits non-zero when the acceptance thresholds are
 not met so a CI job or a reviewer can gate on it.
 """
@@ -32,6 +37,8 @@ __all__ = ["main", "analyze"]
 
 #: Acceptance thresholds from the project's MVP definition.
 MIN_PAD_MATCH_RATE = 0.95
+#: Connectivity F1 the reconstructed netlist must reach against the project's own netlist.
+MIN_CONNECTIVITY_F1 = 0.98
 
 
 def _viewer_outline(result: ReconstructionResult) -> Any:
@@ -55,7 +62,7 @@ def _viewer_copper(result: ReconstructionResult) -> dict[str, list[Any]]:
     from .reconstruct import clip_layer_to_outline, keep_pad_connected_copper
 
     try:
-        top_path, bottom_path, outline_path = result.package.pick_geometry_package()
+        top_path, bottom_path, _outline = result.package.pick_geometry_package()
     except PackageIngestError:
         return {}
     outline = _viewer_outline(result)
@@ -79,6 +86,7 @@ def analyze(
     truth_json: str | Path | None = None,
     tolerance_mm: float = 0.5,
     title: str | None = None,
+    probe_mode: str = "cross_check",
     build_geometry: bool = True,
 ) -> tuple[dict[str, Any], Path]:
     """Run the full analysis and write the report + viewer.
@@ -87,85 +95,103 @@ def analyze(
     JLCEDA Pro desktop app); ``truth_json`` reads an already-exported netlist so the pipeline
     is usable offline.  Returns ``(report, viewer_path)``.
     """
-    package = discover_package(prod_dir)
-    result = reconstruct_from_package(
-        package, tolerance_mm=tolerance_mm, build_geometry=build_geometry
-    )
+    package = discover_package(prod_dir, keep_temp=True)
+    try:
+        result = reconstruct_from_package(
+            package,
+            tolerance_mm=tolerance_mm,
+            build_geometry=build_geometry,
+            probe_mode=probe_mode,
+        )
 
-    truth_graph = None
-    truth_source: str | None = None
-    truth_error: str | None = None
-    if truth_eprj3 is not None:
-        try:
-            from eda_core.cli import EdaCliClient
-            from eda_core.netlist import export_netlist_from_project
+        truth_graph = None
+        truth_source: str | None = None
+        truth_error: str | None = None
+        if truth_eprj3 is not None:
+            try:
+                from eda_core.cli import EdaCliClient
+                from eda_core.netlist import export_netlist_from_project
 
-            cli = EdaCliClient.detect()
-            truth_graph = export_netlist_from_project(cli, str(truth_eprj3))
-            truth_source = f"eprj3:{truth_eprj3}"
-        except Exception as exc:  # noqa: BLE001 - a truth failure must not lose the analysis
-            truth_error = f"{type(exc).__name__}: {exc}"
-    elif truth_json is not None:
-        from eda_core.netlist import parse_jlceda_netlist
+                cli = EdaCliClient.detect()
+                truth_graph = export_netlist_from_project(cli, str(truth_eprj3))
+                truth_source = f"eprj3:{truth_eprj3}"
+            except Exception as exc:  # noqa: BLE001 - a truth failure must not lose the analysis
+                truth_error = f"{type(exc).__name__}: {exc}"
+        elif truth_json is not None:
+            from eda_core.netlist import parse_jlceda_netlist
 
-        path = Path(truth_json)
-        truth_graph = parse_jlceda_netlist(path.read_text(encoding="utf-8"))
-        truth_source = f"json:{path}"
+            path = Path(truth_json)
+            truth_graph = parse_jlceda_netlist(path.read_text(encoding="utf-8"))
+            truth_source = f"json:{path}"
 
-    authoritative_report = None
-    geometry_report = None
-    if truth_graph is not None:
-        authoritative_report = score_against_schematic(result.netlist, truth_graph)
-        if result.geometry is not None:
-            geometry_report = score_against_schematic(result.geometry, truth_graph)
+        authoritative_report = None
+        geometry_report = None
+        probe_report = None
+        if truth_graph is not None:
+            authoritative_report = score_against_schematic(result.netlist, truth_graph)
+            if result.geometry is not None:
+                geometry_report = score_against_schematic(result.geometry, truth_graph)
+            if result.probe_netlist is not None:
+                probe_report = score_against_schematic(result.probe_netlist, truth_graph)
 
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
-    viewer_data = build_viewer_data(
-        result.netlist,
-        title=title or f"CircuitREA · {Path(prod_dir).name}",
-        outline=_viewer_outline(result),
-        copper=_viewer_copper(result),
-    )
-    viewer_path = write_viewer(viewer_data, out_path / "viewer.html")
+        out_path = Path(out_dir)
+        out_path.mkdir(parents=True, exist_ok=True)
+        viewer_data = build_viewer_data(
+            result.netlist,
+            title=title or f"CircuitREA · {Path(prod_dir).name}",
+            outline=_viewer_outline(result),
+            copper=_viewer_copper(result),
+        )
+        viewer_path = write_viewer(viewer_data, out_path / "viewer.html")
 
-    report: dict[str, Any] = {
-        "package": {
-            "root": str(Path(prod_dir)).replace("\\", "/"),
-            "files": [item.to_dict() for item in package.files],
-            "bom_count": len(package.bom),
-            "placement_count": len(package.placements),
-            "warnings": list(package.warnings),
-        },
-        "alignment": result.alignment.to_dict(),
-        "pad_match_rate": round(result.alignment.match_rate, 6),
-        "netlist": result.netlist.to_dict(),
-        "geometry_netlist": result.geometry.to_dict() if result.geometry else None,
-        "cross_check": result.cross_check.to_dict() if result.cross_check else None,
-        "truth": {
-            "source": truth_source,
-            "error": truth_error,
-            "against_authoritative": authoritative_report.to_dict() if authoritative_report else None,
-            "against_geometry": geometry_report.to_dict() if geometry_report else None,
-        },
-        "warnings": list(result.warnings),
-        "viewer": str(viewer_path).replace("\\", "/"),
-        "acceptance": {
-            "pad_match_rate_ok": result.alignment.match_rate >= MIN_PAD_MATCH_RATE,
-            "required_pad_match_rate": MIN_PAD_MATCH_RATE,
-            "f1_ok": bool(
-                authoritative_report is not None
-                and authoritative_report.f1 >= 1.0 - 1e-9
-            )
-            if authoritative_report is not None
-            else None,
-            "f1_required": 1.0,
-        },
-    }
-    report_path = out_path / "report.json"
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-    report["report_path"] = str(report_path).replace("\\", "/")
-    return report, viewer_path
+        reported = authoritative_report
+        report: dict[str, Any] = {
+            "package": {
+                "root": str(Path(prod_dir)).replace("\\", "/"),
+                "files": [item.to_dict() for item in package.files],
+                "bom_count": len(package.bom),
+                "placement_count": len(package.placements),
+                "warnings": list(package.warnings),
+            },
+            "method": {
+                "primary_path": "copper-geometry",
+                "pin_rule": "cpl-pin1-anchor+package-symmetry",
+                "probe_mode": probe_mode,
+                "probe_used_as": "cross-check evidence only",
+            },
+            "alignment": result.alignment.to_dict(),
+            "pad_match_rate": round(result.alignment.match_rate, 6),
+            "netlist": result.netlist.to_dict(),
+            "geometry_netlist": result.geometry.to_dict() if result.geometry else None,
+            "probe_netlist": result.probe_netlist.to_dict() if result.probe_netlist else None,
+            "cross_check": result.cross_check.to_dict() if result.cross_check else None,
+            "truth": {
+                "source": truth_source,
+                "error": truth_error,
+                "against_authoritative": authoritative_report.to_dict()
+                if authoritative_report
+                else None,
+                "against_geometry": geometry_report.to_dict() if geometry_report else None,
+                "against_probe": probe_report.to_dict() if probe_report else None,
+            },
+            "warnings": list(result.warnings),
+            "viewer": str(viewer_path).replace("\\", "/"),
+            "acceptance": {
+                "pad_match_rate_ok": result.alignment.match_rate >= MIN_PAD_MATCH_RATE,
+                "required_pad_match_rate": MIN_PAD_MATCH_RATE,
+                "f1": round(reported.f1, 6) if reported is not None else None,
+                "f1_ok": (reported.f1 >= MIN_CONNECTIVITY_F1 - 1e-9)
+                if reported is not None
+                else None,
+                "f1_required": MIN_CONNECTIVITY_F1,
+            },
+        }
+        report_path = out_path / "report.json"
+        report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        report["report_path"] = str(report_path).replace("\\", "/")
+        return report, viewer_path
+    finally:
+        package.close()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -189,9 +215,19 @@ def main(argv: list[str] | None = None) -> int:
     analyze_cmd.add_argument("--tolerance-mm", type=float, default=0.5)
     analyze_cmd.add_argument("--title", default=None)
     analyze_cmd.add_argument(
+        "--probe",
+        choices=("cross-check", "ignore"),
+        default="cross-check",
+        help=(
+            "JLCEDA flying-probe data: 'cross-check' (default) reports it as independent "
+            "evidence; 'ignore' never reads it, which is the honest setting for measuring "
+            "the geometry-only path"
+        ),
+    )
+    analyze_cmd.add_argument(
         "--no-geometry",
         action="store_true",
-        help="skip the geometric netlist (faster, but no cross-check)",
+        help="skip the geometric reconstruction (debugging aid; not the product path)",
     )
 
     args = parser.parse_args(argv)
@@ -206,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
             truth_json=args.truth_json,
             tolerance_mm=args.tolerance_mm,
             title=args.title,
+            probe_mode=args.probe.replace("-", "_"),
             build_geometry=not args.no_geometry,
         )
     except PackageIngestError as exc:
@@ -218,20 +255,18 @@ def main(argv: list[str] | None = None) -> int:
     acceptance = report["acceptance"]
 
     print(f"package           : {report['package']['root']}")
+    print(f"method            : {report['method']['primary_path']} "
+          f"(pin rule: {report['method']['pin_rule']}, probe: {report['method']['probe_mode']})")
     print(f"placements        : {report['package']['placement_count']}")
     print(f"pad match rate    : {report['pad_match_rate']:.1%} "
           f"({alignment['matched']}/{alignment['total']})")
     print(f"transform         : {alignment['description']}")
     print(f"netlist           : {netlist['origin']} — "
           f"{len(netlist['components'])} components, {netlist['pad_count']} pads")
-    if report["geometry_netlist"]:
-        geometry = report["geometry_netlist"]
-        print(f"geometry netlist  : {len(geometry['components'])} components, "
-              f"{geometry['pad_count']} pads")
     if report["cross_check"]:
         cross = report["cross_check"]
-        print(f"cross-check F1    : {cross['f1']:.4f} "
-              f"(P={cross['precision']:.4f} R={cross['recall']:.4f})")
+        print(f"probe cross-check : F1={cross['f1']:.4f} "
+              f"(P={cross['precision']:.4f} R={cross['recall']:.4f}) [evidence only]")
     if truth["source"]:
         against = truth["against_authoritative"] or {}
         print(f"truth source      : {truth['source']}")

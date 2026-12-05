@@ -1,24 +1,21 @@
 """Physical netlist construction from a manufacturing package.
 
-Two independent physical authorities are available in a production package, and they
-answer the same question differently:
+The primary authority is **copper geometry**: the top/bottom Gerber layers and the plated
+drills say which pads the finished board actually joins, and that answer is available for
+*any* package, from any EDA tool, without any proprietary side file.  This is the path the
+product ships: production package in, physical netlist out, no design database needed.
 
-* **Test-point data** (``FlyingProbeTesting.json``, shipped by JLCEDA in the Gerber ZIP)
-  names every pad and the net it belongs to.  This is the board's real connectivity as the
-  fab's electrical test sees it, and it is authoritative where present.
-* **Copper geometry** (top/bottom copper Gerber + plated drills) says which pads are joined
-  by copper.  It works on any package, including ones with no test data, but only if the
-  Gerber layers are internally consistent.
+JLCEDA additionally embeds a ``FlyingProbeTesting.json`` in its Gerber export.  That file
+is used **only** as an optional independent cross-check and as a diagnostic for damaged
+packages — never as the source of the reported netlist.  When the two disagree the
+disagreement is reported, because a package whose copper and whose fab test data tell
+different stories is a damaged export and the user has to know.
 
-The reconstruction therefore prefers the test-point netlist when the package carries one,
-falls back to geometry when it does not, and — importantly — *compares* the two whenever
-both exist.  That comparison is the evidence that the geometric path is correct, and it is
-reported rather than hidden.
-
-Pin numbers are the one thing board data cannot always give: geometry numbers pads by a
-documented rule (see :func:`infer_pin_numbers`), while test-point data carries real pin
-names.  Both are converted to the shared :class:`eda_core.netlist.NetlistGraph`, so the same
-connectivity-F1 metric grades the reconstruction against the project's real netlist.
+Pin numbers are the one thing board data cannot fully give.  Geometry numbers pads by a
+documented rule (see :func:`infer_pin_numbers`), refined by the CPL's own pin-1 anchor when
+the exporter writes one (``Pad X``/``Pad Y``).  Both paths end in the shared
+:class:`eda_core.netlist.NetlistGraph`, so the same connectivity-F1 metric grades the
+reconstruction against the project's real netlist.
 """
 
 from __future__ import annotations
@@ -29,7 +26,7 @@ import zipfile
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from eda_core.geometry.connectivity import CopperNet, extract_copper_nets
 from eda_core.geometry.gerber_parser import DrillFile, GerberLayer, parse_excellon_file, parse_gerber_file
@@ -73,6 +70,10 @@ __all__ = [
 
 MIN_NET_PADS = 2
 _MIL_TO_MM = 0.0254
+#: How far a package pin may sit from its component centre, in mm, when the footprint name
+#: carries no usable dimensions.  A large connector or a barrel jack is at most ~20 mm
+#: across; anything further away belongs to another component.
+MAX_PIN_HORIZON_MM = 20.0
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +174,13 @@ class PhysicalNetlist:
         return infos
 
     def to_netlist_graph(self) -> NetlistGraph:
+        """Canonical graph over ``(designator, pin)`` pad identities.
+
+        Every attributed pad contributes its pin-to-net binding.  Two pads of the *same*
+        component can legitimately share a net (a trimmer's wiper strapped to one end, a
+        shield tied to ground), and that self-connection is a genuine truth pair, so it is
+        kept rather than filtered.
+        """
         pin_to_net: dict[PinRef, str] = {}
         for pad in self.pads:
             ref = pad.ref
@@ -189,6 +197,9 @@ class PhysicalNetlist:
             if pad.net:
                 counts[pad.net] += 1
         return dict(counts)
+
+    def unattributed_pads(self) -> list[PhysicalPad]:
+        return [pad for pad in self.pads if not pad.designator]
 
     def summary(self) -> str:
         assigned = sum(1 for pad in self.pads if pad.designator)
@@ -237,13 +248,17 @@ class GeometryNetlistResult:
 
 @dataclass
 class ReconstructionResult:
-    """Everything the CLI and viewer need, from both physical sources."""
+    """Everything the CLI and viewer need, from the geometric path and its evidence."""
 
     package: ManufacturingPackage
     netlist: PhysicalNetlist
     alignment: AlignmentResult
     geometry: PhysicalNetlist | None = None
     cross_check: NetlistDiffReport | None = None
+    probe_netlist: PhysicalNetlist | None = None
+    probe_alignment: AlignmentResult | None = None
+    outline: Any = None
+    derived: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -251,6 +266,7 @@ class ReconstructionResult:
             "alignment": self.alignment.to_dict(),
             "netlist": self.netlist.to_dict(),
             "geometry_netlist": self.geometry.to_dict() if self.geometry else None,
+            "probe_netlist": self.probe_netlist.to_dict() if self.probe_netlist else None,
             "cross_check": self.cross_check.to_dict() if self.cross_check else None,
             "warnings": list(self.warnings),
             "package": {
@@ -258,6 +274,7 @@ class ReconstructionResult:
                 "bom_count": len(self.package.bom),
                 "placement_count": len(self.package.placements),
             },
+            "derived": dict(self.derived),
         }
 
 
@@ -663,18 +680,158 @@ def _dedupe_through_hole_pads(
     return list(top_pads), remaining
 
 
+def _nearest_placement(pad: PhysicalPad, placements: Sequence[PlacementEntry]) -> str | None:
+    """Designator of the component whose CPL centre is nearest ``pad``.
+
+    This is the ownership tie-breaker used when a large package's search horizon overlaps a
+    small neighbour's pads: the pad belongs to whichever centre is closest, which is the same
+    Voronoi partition the editor itself would draw.
+    """
+    best: tuple[float, str] | None = None
+    for placement in placements:
+        distance = math.dist((pad.x, pad.y), (placement.mid_x, placement.mid_y))
+        if best is None or distance < best[0]:
+            best = (distance, placement.designator)
+    return best[1] if best is not None else None
+
+
 def _attribute_pads(
     pads: Sequence[PhysicalPad],
     placements: Sequence[PlacementEntry],
+    *,
+    anchor_tolerance_mm: float = 0.05,
+    symmetry_tolerance_mm: float = 1.0,
 ) -> tuple[list[PhysicalComponent], list[PhysicalPad], list[str]]:
-    """Attach each pad to exactly one component: the nearest footprint that contains it.
+    """Attach each pad to exactly one component and give every attributed pad its pin.
 
-    Footprint radii overlap, so "every component whose radius contains the pad" assigns a pad
-    to several parts and inflates every net.  Each pad goes to its nearest containing
-    component instead.  A component with N declared pins keeps only its N nearest pads, and
-    the surplus is reported rather than silently changing the pin count.
+    A pure nearest-centre match is not good enough on a real board.  Footprint radii
+    overlap badly (a 0402 capacitor's pads sit 0.4 mm from its centre while a P10.5 lead
+    resistor's sit 5.25 mm from its own), so ranking a pad by raw distance to a component
+    centre lets a big part steal a small part's pad.  Two stronger facts are used first:
+
+    1. **Pin-1 anchor.**  The CPL's ``Pad X``/``Pad Y`` columns are the coordinates of the
+       component's *first pad* (JLCEDA writes exactly that; measured residual on a real
+       board is < 1 um).  Where that anchor is present it pins pad 1 to the correct
+       component outright, which resolves the overlap with certainty instead of by score.
+    2. **Package symmetry.**  Pin 2 of a 2-pin part is the reflection of pin 1 through the
+       CPL's ``Mid X``/``Mid Y`` centre; for a multi-pin part the remaining pads are ordered
+       counter-clockwise from pin 1, which is the conventional pin numbering for DIP/SOIC.
+       This turns one anchored pad into the whole pin set.
+
+    Only components the anchors did not resolve fall back to nearest-centre assignment,
+    and a pad that no anchor reaches stays unattributed rather than being forced onto a
+    neighbour — an unattributed pad is a visible, honest gap, whereas a wrong attribution
+    silently rewrites the netlist.
     """
     warnings: list[str] = []
+    pad_list = [PhysicalPad(x=p.x, y=p.y, side=p.side, net=p.net, area_mm2=p.area_mm2) for p in pads]
+    points = [pad.point for pad in pad_list]
+    tree = STRtree(points) if points else None
+
+    owner: dict[int, str] = {}
+    pin_of: dict[tuple[str, str], int] = {}
+    available = set(range(len(pad_list)))
+
+    def claim(index: int, designator: str, pin: str) -> None:
+        owner[index] = designator
+        pin_of[(designator, pin)] = index
+        available.discard(index)
+
+    def free(indexes: Iterable[int]) -> list[int]:
+        return [index for index in indexes if index in available]
+
+    # 1) Pin 1 from the CPL's own pin-1 anchor.
+    unresolved: list[PlacementEntry] = []
+    for placement in placements:
+        if tree is None or placement.pad_x is None or placement.pad_y is None:
+            unresolved.append(placement)
+            continue
+        anchor = Point(placement.pad_x, placement.pad_y)
+        indexes = free(int(match) for match in tree.query(anchor.buffer(anchor_tolerance_mm)))
+        if not indexes:
+            unresolved.append(placement)
+            continue
+        best = min(indexes, key=lambda i: math.dist((anchor.x, anchor.y), (pad_list[i].x, pad_list[i].y)))
+        if math.dist((anchor.x, anchor.y), (pad_list[best].x, pad_list[best].y)) > anchor_tolerance_mm:
+            unresolved.append(placement)
+            continue
+        claim(best, placement.designator, "1")
+
+    # 2) The rest of each anchored component's pins, from its own package symmetry.
+    #
+    # Two-pin parts are exact: pin 2 is pin 1 reflected through the CPL centre, which is how
+    # a symmetric passive is drawn.  For a 3+ pin part the remaining pins are the free pads
+    # inside the footprint radius, taken counter-clockwise from pin 1 — the conventional
+    # DIP/SOIC numbering.  The radius gate matters: without it a large package's search
+    # horizon overlaps its neighbours and it sweeps up their pads, which corrupts several
+    # nets at once.  When the footprint name gives no usable dimension the radius is small
+    # and the component keeps only its anchored pin, which is an honest, visible partial
+    # result rather than a silently wrong netlist.
+    for placement in placements:
+        first = pin_of.get((placement.designator, "1"))
+        if first is None or tree is None:
+            continue
+        expected = max(int(placement.pins), 1)
+        if expected == 1:
+            continue
+        pin1 = (pad_list[first].x, pad_list[first].y)
+        if expected == 2:
+            mirrored = (2 * placement.mid_x - pin1[0], 2 * placement.mid_y - pin1[1])
+            indexes = free(
+                int(match) for match in tree.query(Point(*mirrored).buffer(symmetry_tolerance_mm))
+            )
+            if not indexes:
+                continue
+            best = min(indexes, key=lambda i: math.dist(mirrored, (pad_list[i].x, pad_list[i].y)))
+            if math.dist(mirrored, (pad_list[best].x, pad_list[best].y)) <= symmetry_tolerance_mm:
+                claim(best, placement.designator, "2")
+            continue
+        radius = footprint_radius_mm(placement.pins, footprint=placement.footprint)
+        indexes = free(
+            int(match)
+            for match in tree.query(Point(placement.mid_x, placement.mid_y).buffer(radius))
+        )
+        start = math.atan2(pin1[1] - placement.mid_y, pin1[0] - placement.mid_x)
+        ranked = sorted(
+            indexes,
+            key=lambda i: (
+                math.atan2(pad_list[i].y - placement.mid_y, pad_list[i].x - placement.mid_x) - start
+            )
+            % (2 * math.pi),
+        )
+        for order, index in enumerate(ranked[: expected - 1], start=2):
+            claim(index, placement.designator, str(order))
+
+    # 3) Fallback: nearest component centre, honouring each component's pin capacity.
+    if available:
+        candidates: list[tuple[float, int, str]] = []
+        for index in available:
+            for placement in placements:
+                candidates.append(
+                    (
+                        math.dist((pad_list[index].x, pad_list[index].y), (placement.mid_x, placement.mid_y)),
+                        index,
+                        placement.designator,
+                    )
+                )
+        candidates.sort()
+        counts: Counter[str] = Counter(designator for designator, _pin in pin_of)
+        capacity = {
+            placement.designator: max(int(placement.pins), 1) for placement in placements
+        }
+        for _distance, index, designator in candidates:
+            if index not in available:
+                continue
+            if counts[designator] >= capacity[designator]:
+                continue
+            pin = str(counts[designator] + 1)
+            while (designator, pin) in pin_of:  # a gap left by symmetry, e.g. 2 pins of 3
+                counts[designator] += 1
+                pin = str(counts[designator] + 1)
+            claim(index, designator, pin)
+            counts[designator] += 1
+
+    # Assemble components from the resulting ownership map.
     components = {
         placement.designator: PhysicalComponent(
             designator=placement.designator,
@@ -684,60 +841,41 @@ def _attribute_pads(
         )
         for placement in placements
     }
-
-    claimed: dict[int, tuple[str, float]] = {}
-    for index, pad in enumerate(pads):
-        for placement in placements:
-            radius = footprint_radius_mm(placement.pins, footprint=placement.footprint)
-            distance = math.dist((pad.x, pad.y), (placement.mid_x, placement.mid_y))
-            if distance > radius:
-                continue
-            current = claimed.get(index)
-            if current is None or distance < current[1]:
-                claimed[index] = (placement.designator, distance)
-
-    unattributed = 0
-    for index, pad in enumerate(pads):
-        owner = claimed.get(index)
-        if owner is None:
-            unattributed += 1
-            continue
-        components[owner[0]].pads.append(
-            PhysicalPad(
-                x=pad.x, y=pad.y, side=pad.side, designator=owner[0],
-                net=pad.net, area_mm2=pad.area_mm2,
-            )
+    attributed: list[PhysicalPad] = []
+    for (designator, pin), index in sorted(pin_of.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+        pad = pad_list[index]
+        numbered = PhysicalPad(
+            x=pad.x,
+            y=pad.y,
+            side=pad.side,
+            designator=designator,
+            pin=pin,
+            net=pad.net,
+            area_mm2=pad.area_mm2,
         )
+        components[designator].pads.append(numbered)
+        attributed.append(numbered)
 
-    numbered_pads: list[PhysicalPad] = []
     for component in components.values():
+        component.pads.sort(key=lambda pad: pad.pin or "")
         expected = component.pin_count
         found = len(component.pads)
         if found == 0:
             warnings.append(f"{component.designator}: no pad found in copper")
-            continue
-        if found > expected:
-            component.pads.sort(
-                key=lambda pad: math.dist(
-                    (pad.x, pad.y), (component.placement.mid_x, component.placement.mid_y)
-                )
-            )
+        elif found < expected:
             warnings.append(
-                f"{component.designator}: {found} pads claimed but the CPL declares "
-                f"{expected} pins; keeping the {expected} nearest"
+                f"{component.designator}: only {found} of {expected} pins found in copper"
             )
-            component.pads = component.pads[:expected]
-        numbered = infer_pin_numbers(component.pads)
-        component.pads = numbered
-        if len(numbered) < expected:
-            warnings.append(
-                f"{component.designator}: only {len(numbered)} of {expected} pins in copper"
-            )
-        numbered_pads.extend(numbered)
 
-    if unattributed:
-        warnings.append(f"{unattributed} pad(s) belong to no component")
-    return list(components.values()), numbered_pads, warnings
+    stray = [index for index in range(len(pad_list)) if index not in owner]
+    if stray:
+        warnings.append(f"{len(stray)} pad(s) belong to no component")
+        attributed.extend(
+            PhysicalPad(x=pad_list[index].x, y=pad_list[index].y, side=pad_list[index].side,
+                        net=pad_list[index].net, area_mm2=pad_list[index].area_mm2)
+            for index in stray
+        )
+    return list(components.values()), attributed, warnings
 
 
 def build_physical_netlist(
@@ -763,6 +901,7 @@ def build_physical_netlist(
     top_pads, bottom_pads = _dedupe_through_hole_pads(top_pads, bottom_pads)
 
     components, attributed, warnings = _attribute_pads(top_pads + bottom_pads, transformed)
+    stray = sum(1 for pad in attributed if not pad.designator)
     return PhysicalNetlist(
         components=components,
         pads=attributed,
@@ -773,6 +912,9 @@ def build_physical_netlist(
             "alignment": alignment.to_dict(),
             "top_pads": len(top_pads),
             "bottom_pads": len(bottom_pads),
+            "attributed_pads": len(attributed) - stray,
+            "unattributed_pads": stray,
+            "pin_rule": "cpl-pin1-anchor+package-symmetry",
         },
         origin="geometry",
     )
@@ -947,17 +1089,29 @@ def reconstruct_from_package(
     tolerance_mm: float = 0.5,
     clip: bool = True,
     build_geometry: bool = True,
+    probe_mode: str = "cross_check",
 ) -> ReconstructionResult:
-    """Run the full reconstruction over a package, using every available authority.
+    """Reconstruct the physical netlist of a production package from its copper geometry.
 
-    Order of preference for the reported netlist:
+    The reported netlist always comes from **copper connectivity** joined with the CPL's
+    pad anchors.  That path has no dependency on any proprietary side file, so the same
+    code answers for exports from any EDA tool.
 
-    1. test-point data shipped in the package (authoritative pad names and nets);
-    2. geometric connectivity (works on any package).
+    ``probe_mode`` controls the optional JLCEDA ``FlyingProbeTesting.json``:
 
-    When both exist the geometric result is still built and compared, and the resulting diff
-    is reported as evidence rather than being used to overwrite the authoritative netlist.
+    * ``"cross_check"`` (default) — parse it if the package carries one and report the
+      connectivity F1 between it and the geometric netlist.  A low score is a genuine
+      finding (the package's own copper and its own fab test data disagree), and it is
+      reported as a warning rather than swallowed;
+    * ``"ignore"`` — never look at it.  This is the honest setting for measuring the
+      geometric path, and it is what the acceptance evidence for a real board uses;
+    * ``"off"`` / ``False``-like values are treated as ``"ignore"``.
+
+    ``build_geometry=False`` skips the geometric netlist entirely and returns only the
+    probe netlist when one exists; it is a debugging aid, not the product path.
     """
+    from .ingest import LayerRole
+
     top_path, bottom_path, outline_path = package.pick_geometry_package()
     if top_path is None:
         raise ValueError(f"package {package.root} has no top copper layer")
@@ -965,6 +1119,7 @@ def reconstruct_from_package(
     bottom_layer = _layer_from_package(bottom_path)
 
     warnings: list[str] = []
+    outline = None
     if clip and outline_path is not None:
         outline_layer = parse_gerber_file(outline_path)
         outline = outline_layer.centerline_outline() or outline_layer.outline_polygon()
@@ -982,37 +1137,28 @@ def reconstruct_from_package(
     target_pads = _pads_of(top_layer, bottom_layer)
     alignment = align_placements(package.placements, target_pads, tolerance_mm=tolerance_mm)
 
-    probe = load_test_point_data(package)
-    probe_alignment: AlignmentResult | None = None
-    if probe is not None:
-        # The probe's own frame usually differs from the Gerber frame (different origin), so
-        # the pads are translated onto the copper before the viewer draws them together.
-        probe_alignment = align_probe_to_gerber(probe, top_layer, bottom_layer)
-        netlist = build_netlist_from_test_points(
-            probe, package.placements, alignment=probe_alignment
-        )
-        warnings.append(
-            f"netlist built from test-point data (probe aligned by "
-            f"{probe_alignment.transform.describe()})"
-        )
-    else:
-        warnings.append("no test-point data in package; falling back to geometry")
+    drill_files = package.drill_files()
+    plated = next((item for item in drill_files if item.role is LayerRole.DRILL_PLATED), None)
+    drills = parse_excellon_file(plated.path) if plated is not None else DrillFile(plated=True, hits=[])
+    if plated is None:
+        warnings.append("no plated drill file: through-hole pads cannot bridge the two layers")
+
+    probe = None
+    if str(probe_mode).lower() != "ignore":
+        probe = load_test_point_data(package)
 
     geometry: PhysicalNetlist | None = None
+    netlist: PhysicalNetlist
     cross_check: NetlistDiffReport | None = None
+    probe_netlist: PhysicalNetlist | None = None
+    probe_alignment: AlignmentResult | None = None
+
     if build_geometry:
         connected_top = keep_pad_connected_copper(top_layer) if clip else top_layer
         connected_bottom = (
             keep_pad_connected_copper(bottom_layer)
             if (clip and bottom_layer is not None)
             else bottom_layer
-        )
-        drill_files = package.drill_files()
-        plated = next((item for item in drill_files if item.role.value == "drill_plated"), None)
-        drills = (
-            parse_excellon_file(plated.path)
-            if plated is not None
-            else DrillFile(plated=True, hits=[])
         )
         geometry = build_physical_netlist(
             connected_top,
@@ -1022,25 +1168,53 @@ def reconstruct_from_package(
             alignment=alignment,
         )
         warnings.extend(geometry.warnings)
-        if probe is not None:
+        netlist = geometry
+    else:  # pragma: no cover - diagnostic path
+        netlist = PhysicalNetlist(origin="empty")
+
+    if probe is not None:
+        probe_alignment = align_probe_to_gerber(probe, top_layer, bottom_layer)
+        probe_netlist = build_netlist_from_test_points(
+            probe, package.placements, alignment=probe_alignment
+        )
+        if not build_geometry:
+            netlist = probe_netlist
+        if geometry is not None:
             cross_check = compare_pin_net_pairs(
                 geometry.to_netlist_graph(),
-                netlist.to_netlist_graph(),
+                probe_netlist.to_netlist_graph(),
                 compare_components=False,
             )
             warnings.append(
-                f"geometric netlist cross-checked against test-point netlist: "
-                f"F1={cross_check.f1:.4f}"
+                f"flying-probe cross-check of the geometric netlist (evidence only, the "
+                f"reported netlist is geometry): F1={cross_check.f1:.4f} "
+                f"(P={cross_check.precision:.4f}, R={cross_check.recall:.4f})"
             )
+            if cross_check.f1 < 0.95:
+                warnings.append(
+                    "WARNING: this package's copper and its flying-probe data disagree "
+                    f"(F1={cross_check.f1:.4f}); treat it as a damaged/inconsistent export"
+                )
 
-    return ReconstructionResult(
+    if build_geometry:
+        attributed = len([pad for pad in netlist.pads if pad.designator])
+        warnings.append(
+            f"geometric netlist: {attributed}/{len(netlist.pads)} pads attributed to a "
+            f"component (pin rule: CPL pin-1 anchor + package symmetry)"
+        )
+
+    result = ReconstructionResult(
         package=package,
         netlist=netlist,
         alignment=alignment,
-        geometry=geometry,
+        geometry=geometry if geometry is not netlist else None,
         cross_check=cross_check,
+        probe_netlist=probe_netlist,
+        probe_alignment=probe_alignment,
         warnings=warnings,
     )
+    result.outline = outline
+    return result
 
 
 def load_test_point_data(package: ManufacturingPackage) -> dict[str, Any] | None:
@@ -1097,13 +1271,19 @@ def _archive_for_directory(
 ) -> Path | None:
     """Return the archive whose extraction produced ``directory``, if any.
 
-    ``_unpack_zip`` extracts ``<archive>.zip`` into ``<archive>`` next to it, so the mapping is
-    by name.  Directories that were not produced by unpacking return ``None``.
+    Archives are unpacked into scratch directories now, so the mapping cannot be inferred
+    from names; the package records it while walking (``archive_map``).  A directory that
+    was already on disk (no archive behind it) returns ``None``.
     """
-    directory = Path(directory)
-    for archive in package.root.rglob("*.zip"):
-        if archive.with_suffix("").resolve() == directory.resolve():
-            return archive
+    directory = Path(directory).resolve()
+    for extracted, archive in (package.archive_map or {}).items():
+        if Path(extracted).resolve() == directory:
+            return Path(archive)
+    # A file may sit in a *sub*directory of an extraction; walk the ancestry.
+    for extracted, archive in (package.archive_map or {}).items():
+        extracted_path = Path(extracted).resolve()
+        if directory.is_relative_to(extracted_path):
+            return Path(archive)
     return None
 
 

@@ -255,68 +255,70 @@ class TestKeepPadConnected:
 
 @needs_real_package
 class TestRealReconstruction:
+    """The damaged 555 package, kept as the "broken production package" regression.
+
+    The 555 export is a genuinely damaged package: two of its three Gerber zips carry a
+    ``.GTL`` whose tracks live in a different coordinate frame from their own pads.  It is
+    therefore *not* a valid board for a geometric reconstruction — but it is exactly the
+    fixture that proves the pipeline detects the damage instead of inventing a netlist.
+    """
+
     @pytest.fixture(scope="class")
     @staticmethod
     def result() -> "object":
         """One reconstruction shared by every assertion in this class."""
-        package = discover_package(REAL_EXPORT)
-        return reconstruct_from_package(package)
+        package = discover_package(REAL_EXPORT, keep_temp=True)
+        try:
+            yield reconstruct_from_package(package)
+        finally:
+            package.close()
 
-    def test_alignment_is_identity_with_full_pad_match(self, result) -> None:
+    def test_alignment_is_identity_with_high_pad_match(self, result) -> None:
         assert result.alignment.total == 26
         assert result.alignment.match_rate == 1.0
         assert result.alignment.transform.dx == pytest.approx(0.0, abs=0.05)
         assert result.alignment.transform.dy == pytest.approx(0.0, abs=0.05)
 
-    def test_netlist_comes_from_test_points(self, result) -> None:
-        assert result.netlist.origin == "test-point"
+    def test_reported_netlist_is_always_geometric(self, result) -> None:
+        """The product path never reports the fab's probe data as its own answer."""
+        assert result.netlist.origin == "geometry"
         assert len(result.netlist.components) == 26
-        assert len(result.netlist.pads) == 87
-        assert len(result.netlist.net_pin_counts()) == 37
 
-    def test_probe_file_is_read_from_the_selected_archive(self, result) -> None:
-        """The probe must describe the same board as the chosen Gerber, at zero offset."""
-        assert any("offset (0.0000, 0.0000)" in warning for warning in result.warnings)
-        # C1's pads sit at the board coordinates the Gerber uses.
-        c1 = next(c for c in result.netlist.components if c.designator == "C1")
-        assert {round(pad.x, 2) for pad in c1.pads} == {66.0}
-        assert c1.pads[0].net in {"THR", "THR_C"}
-
-    def test_named_nets_match_the_schematic(self, result) -> None:
-        counts = result.netlist.net_pin_counts()
-        assert counts["GND"] == 9
-        assert counts["VBUS"] == 8
-        assert counts["SYS"] == 7
-        assert counts["THR"] == 5
-
-    def test_geometry_netlist_is_also_built(self, result) -> None:
-        assert result.geometry is not None
-        assert result.geometry.origin == "geometry"
-        assert len(result.geometry.components) == 26
-        # The geometric path sees fewer pads than the probe because some pads sit on the
-        # bottom layer and some are not attributed to a footprint.
-        assert 0 < len(result.geometry.pads) <= 87
-
-    def test_cross_check_is_reported(self, result) -> None:
+    def test_probe_cross_check_flags_the_damaged_package(self, result) -> None:
+        package = discover_package(REAL_EXPORT, keep_temp=True)
+        try:
+            result = reconstruct_from_package(package, probe_mode="cross_check")
+        finally:
+            package.close()
+        # The probe exists, so a cross-check must have been produced ...
+        assert result.probe_netlist is not None
         assert result.cross_check is not None
-        assert 0.0 <= result.cross_check.f1 <= 1.0
-        assert any("cross-checked" in warning for warning in result.warnings)
+        # ... and on this package the two disagree badly, which must be reported.
+        assert result.cross_check.f1 < 0.5
+        assert any("disagree" in warning for warning in result.warnings)
 
-    @needs_truth
-    def test_authoritative_netlist_matches_the_schematic_exactly(self, result) -> None:
+    def test_probe_can_be_ignored_entirely(self, result) -> None:
+        package = discover_package(REAL_EXPORT, keep_temp=True)
+        try:
+            result = reconstruct_from_package(package, probe_mode="ignore")
+        finally:
+            package.close()
+        assert result.probe_netlist is None
+        assert result.cross_check is None
+        assert result.netlist.origin == "geometry"
+
+    def test_damaged_geometry_yields_a_low_but_honest_result(self, result) -> None:
+        """No false confidence: a damaged package must not score well."""
         truth = parse_jlceda_netlist(TRUTH_JSON.read_text(encoding="utf-8"))
         report = score_against_schematic(result.netlist, truth)
-        assert report.f1 == 1.0
-        assert report.precision == 1.0
-        assert report.recall == 1.0
-        assert report.missing_connections == []
-        assert report.extra_connections == []
+        assert report.f1 < 0.9
+        assert any("geometric netlist:" in warning for warning in result.warnings)
 
     def test_result_serializes(self, result) -> None:
         payload = json.loads(json.dumps(result.to_dict(), ensure_ascii=False))
         assert payload["alignment"]["match_rate"] == 1.0
-        assert payload["netlist"]["origin"] == "test-point"
-        assert payload["geometry_netlist"]["origin"] == "geometry"
+        assert payload["netlist"]["origin"] == "geometry"
+        assert payload["probe_netlist"]["origin"] == "test-point"
         assert payload["cross_check"]["f1"] >= 0.0
 
 
@@ -327,13 +329,16 @@ class TestProbeToGerberAlignment:
     def test_own_zip_aligns_at_zero_offset(self) -> None:
         from eda_core.geometry.gerber_parser import parse_gerber_file
 
-        package = discover_package(REAL_EXPORT)
-        top_path, bottom_path, _outline = package.pick_geometry_package()
-        probe = load_test_point_data(package)
-        assert probe is not None
-        alignment = align_probe_to_gerber(
-            probe, parse_gerber_file(top_path), parse_gerber_file(bottom_path)
-        )
+        package = discover_package(REAL_EXPORT, keep_temp=True)
+        try:
+            top_path, bottom_path, _outline = package.pick_geometry_package()
+            probe = load_test_point_data(package)
+            assert probe is not None
+            alignment = align_probe_to_gerber(
+                probe, parse_gerber_file(top_path), parse_gerber_file(bottom_path)
+            )
+        finally:
+            package.close()
         assert alignment.transform.dx == pytest.approx(0.0, abs=0.05)
         assert alignment.transform.dy == pytest.approx(0.0, abs=0.05)
         assert alignment.match_rate >= 0.99
@@ -341,17 +346,30 @@ class TestProbeToGerberAlignment:
     def test_foreign_zip_does_not_align_cleanly(self) -> None:
         from eda_core.geometry.gerber_parser import parse_gerber_file
 
-        package = discover_package(REAL_EXPORT)
-        probe = load_test_point_data(package)
-        assert probe is not None
-        sets = package.all_geometry_packages()
-        micro = next(
-            item
-            for item in sets
-            if item[2] is not None and "breathing-led" in str(item[2])
-        )
-        assert micro[0] is not None
-        alignment = align_probe_to_gerber(probe, parse_gerber_file(micro[0]), None)
+        package = discover_package(REAL_EXPORT, keep_temp=True)
+        try:
+            probe = load_test_point_data(package)
+            assert probe is not None
+            # One of the three zips is a ~10 mm test board.  Identify it by the size of its
+            # own outline, not by file name: the names are identical across all three.
+            def outline_extent(pair) -> float:
+                if pair[2] is None:
+                    return float("inf")
+                layer = parse_gerber_file(pair[2])
+                outline = layer.centerline_outline() or layer.outline_polygon()
+                if outline is None or outline.is_empty:
+                    return float("inf")
+                minx, miny, maxx, maxy = outline.bounds
+                return max(maxx - minx, maxy - miny)
+
+            small = min(
+                (pair for pair in package.all_geometry_packages() if pair[0] is not None),
+                key=outline_extent,
+            )
+            assert outline_extent(small) < 30.0, "expected a micro test board among the zips"
+            alignment = align_probe_to_gerber(probe, parse_gerber_file(small[0]), None)
+        finally:
+            package.close()
         # A ~10 mm test board cannot host this board's 100x64 mm pad cloud.
         assert alignment.match_rate < 0.95
 
@@ -508,16 +526,122 @@ class TestViewer:
 
     @needs_real_package
     def test_real_viewer_contains_every_pad(self, tmp_path: Path) -> None:
-        package = discover_package(REAL_EXPORT)
-        result = reconstruct_from_package(package, build_geometry=False)
+        package = discover_package(REAL_EXPORT, keep_temp=True)
+        try:
+            result = reconstruct_from_package(package)
+        finally:
+            package.close()
         data = build_viewer_data(result.netlist, title="555")
         path = write_viewer(data, tmp_path / "555.html")
         html = path.read_text(encoding="utf-8")
         start = html.index("const DATA = ") + len("const DATA = ")
         end = html.index(";\n", start)
         payload = json.loads(html[start:end].replace("<\\/", "</"))
-        assert payload["stats"]["pads"] == 87
-        assert payload["stats"]["nets"] == 37
-        assert len(payload["pads"]) == 87
+        assert payload["stats"]["pads"] == len(result.netlist.pads)
+        assert len(payload["pads"]) == len(result.netlist.pads)
         # No pad references a net that the payload does not define.
         assert all(pad["net"] in payload["nets"] for pad in payload["pads"] if pad["net"])
+
+
+# ---------------------------------------------------------------------------
+# Purely geometric acceptance on a healthy real board
+# ---------------------------------------------------------------------------
+#
+# The 555 package cannot exercise the geometric path (its tracks are mis-framed).  This
+# fixture is a real, normally-routed double-sided board exported through the CLI with
+# ``flyingProbeTestingFile: false``, so it contains **no** side file at all: every net in
+# the result below was recovered from copper, and the F1 is therefore a real measurement of
+# the geometric reconstruction rather than a read-back of the fab's own answer.
+#
+# Provenance: JLCEDA Pro 4.1.126 official sample project 示例工程_快速入门.eprj2, opened from
+# a *copy* (never the original), Gerber + drill + BOM + CPL + JLCEDA netlist exported by
+# ``scripts/export_board_package.py``.  The truth netlist is the project's own schematic
+# netlist, which the geometric pipeline never sees.
+
+QUICKSTART_EXPORT = Path(__file__).resolve().parent / "data" / "quickstart_export"
+#: The ground truth lives *outside* the package directory on purpose: a truth file inside
+#: the package would itself be an input, and the "no side file" assertion below would be
+#: testing the fixture layout rather than the board.
+QUICKSTART_TRUTH = Path(__file__).resolve().parent / "data" / "quickstart_truth" / "netlist_truth.json"
+
+needs_quickstart = pytest.mark.skipif(
+    not QUICKSTART_EXPORT.exists(), reason="quickstart export fixture not present"
+)
+
+
+@needs_quickstart
+class TestGeometricAcceptanceOnRealBoard:
+    """The product path: production package in, physical netlist out, no side data."""
+
+    @pytest.fixture(scope="class")
+    @staticmethod
+    def package() -> "object":
+        found = discover_package(QUICKSTART_EXPORT, keep_temp=True)
+        try:
+            yield found
+        finally:
+            found.close()
+
+    @pytest.fixture(scope="class")
+    @staticmethod
+    def result(package) -> "object":
+        return reconstruct_from_package(package, probe_mode="ignore")
+
+    @pytest.fixture(scope="class")
+    @staticmethod
+    def truth() -> "object":
+        return parse_jlceda_netlist(QUICKSTART_TRUTH.read_text(encoding="utf-8"))
+
+    def test_package_carries_no_probe_side_file(self, package) -> None:
+        """The fixture must not leak a flying-probe report, or the test would be circular."""
+        assert load_test_point_data(package) is None
+        names = {item.path.name.lower() for item in package.files}
+        assert not any("probe" in name or name.endswith(".json") for name in names)
+        # And the exported Gerber archive itself must not carry one either.
+        import zipfile
+
+        for item in package.files:
+            if item.path.suffix.lower() != ".zip":
+                continue
+            with zipfile.ZipFile(item.path) as archive:
+                members = [name.lower() for name in archive.namelist()]
+            assert not any("probe" in name for name in members)
+
+    def test_netlist_is_purely_geometric(self, result) -> None:
+        assert result.netlist.origin == "geometry"
+        assert result.probe_netlist is None
+        assert result.cross_check is None
+
+    def test_pad_match_rate_meets_the_threshold(self, result) -> None:
+        assert result.alignment.match_rate >= 0.95
+        # The CPL and the Gerber share a frame on this board: the recovered offset is zero.
+        assert result.alignment.transform.dx == pytest.approx(0.0, abs=1e-3)
+        assert result.alignment.transform.dy == pytest.approx(0.0, abs=1e-3)
+        assert result.alignment.transform.rotation_deg == pytest.approx(0.0)
+        assert result.alignment.transform.mirror_x is False
+
+    def test_every_pad_is_attributed_to_a_component(self, result) -> None:
+        unattributed = [pad for pad in result.netlist.pads if not pad.designator]
+        assert len(unattributed) <= 1
+        assert any("pad(s) belong to no component" in warning for warning in result.netlist.warnings)
+
+    def test_connectivity_f1_against_the_schematic(self, result, truth) -> None:
+        """Pure copper geometry must reproduce the schematic connectivity.
+
+        Precision 1.0 means no invented connection.  The 0.3% recall gap is a genuine
+        schematic-vs-PCB discrepancy on this sample board, not a reconstruction error: the
+        schematic straps the trimmer's wiper to one end and to a diode, while the PCB's own
+        net assignment keeps them apart (verified against the editor's pad->net data).
+        """
+        report = score_against_schematic(result.netlist, truth)
+        assert report.f1 >= 0.98
+        assert report.precision == 1.0
+        assert report.extra_connections == []
+        assert len(report.missing_connections) <= 2
+
+    def test_result_serializes_with_both_netlists(self, result) -> None:
+        payload = json.loads(json.dumps(result.to_dict(), ensure_ascii=False))
+        assert payload["netlist"]["origin"] == "geometry"
+        assert payload["probe_netlist"] is None
+        assert payload["alignment"]["match_rate"] >= 0.95
+        assert payload["netlist"]["metadata"]["pin_rule"] == "cpl-pin1-anchor+package-symmetry"

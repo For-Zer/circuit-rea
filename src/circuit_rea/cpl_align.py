@@ -239,19 +239,26 @@ class AlignmentCandidate:
     expected_pads: int = 0
     mean_distance_mm: float = 0.0
     max_distance_mm: float = 0.0
+    #: How the offset hypothesis was derived: ``"anchor"`` (from the CPL's own pin-1
+    #: columns, exact), ``"vote"``/``"centroid"``/``"bbox"``/``"zero"`` otherwise.
+    offset_source: str = ""
 
     @property
     def match_rate(self) -> float:
         return self.matched / self.total if self.total else 0.0
 
-    def score_key(self) -> tuple[float, float, float]:
-        """Sort key: most placements inside their footprint, then tightest clusters.
+    def score_key(self) -> tuple[float, ...]:
+        """Sort key: anchored offsets first, then most placements matched, then tightest.
 
-        The mean residual is a tie-breaker after the match count, so between two
-        hypotheses that match the same number of placements the one that puts them more
-        precisely onto their pad centroids wins.
+        An offset derived from the CPL's own pin-1 anchors is a *measurement*, not a guess:
+        every anchor agrees with the copper to well under a micron.  It therefore outranks
+        every searched offset, because the footprint-radius score cannot tell a correct
+        alignment from one shifted by a fraction of a millimetre — both put a pad inside
+        every footprint.  Without this precedence a real board locks onto a spurious
+        0.35 mm translation and loses several pins per net.
         """
         return (
+            1.0 if self.offset_source == "anchor" else 0.0,
             self.match_rate,
             -self.mean_distance_mm,
             -abs(self.transform.dx) - abs(self.transform.dy),
@@ -261,6 +268,7 @@ class AlignmentCandidate:
         return {
             "transform": self.transform.to_dict(),
             "description": self.transform.describe(),
+            "offset_source": self.offset_source,
             "matched": self.matched,
             "total": self.total,
             "match_rate": round(self.match_rate, 6),
@@ -491,6 +499,68 @@ def _bbox_offset(
     )
 
 
+def _anchor_offset(
+    placements: Sequence[PlacementEntry],
+    pads: Sequence[PadTarget],
+    *,
+    rotation_deg: float,
+    mirror_x: bool,
+    tolerance_mm: float,
+) -> tuple[float, float] | None:
+    """Board offset implied by the CPL's own pin-1 anchors, when the exporter writes them.
+
+    JLCEDA's placement table carries ``Pad X``/``Pad Y``: the coordinates of the component's
+    *first pad* in the same frame as ``Mid X``/``Mid Y``.  Because a pin-1 anchor is a real
+    pad position, its correspondence to a copper pad is exact — measured residual on a real
+    board is under a micron — so the translation falls out of a vote instead of a search.
+
+    The vote is over vectors from each **transformed** anchor to its nearest copper pad,
+    binned at <=50 um and refined to the mean of the winning bin.  The anchor lives in the
+    CPL frame exactly like ``Mid X``/``Mid Y``, so the candidate rotation/mirror applies to
+    it as well; the remaining translation is what the vote solves for.  A correct alignment
+    makes every anchor vote the same (near-zero) vector; a wrong one scatters, and the
+    function returns ``None`` so the caller keeps its other hypotheses.
+    """
+    if not placements or not pads:
+        return None
+    anchors = [
+        transform_point(
+            placement.pad_x,
+            placement.pad_y,
+            rotation_deg=rotation_deg,
+            mirror_x=mirror_x,
+        )
+        for placement in placements
+        if placement.pad_x is not None and placement.pad_y is not None
+    ]
+    if len(anchors) < max(2, int(len(placements) * 0.5)):
+        return None
+    pad_tree = STRtree([pad.point for pad in pads])
+    pad_coords = [(pad.x, pad.y) for pad in pads]
+    grid = min(max(tolerance_mm, 0.05), 1.0)
+    votes: dict[tuple[int, int], list[tuple[float, float]]] = {}
+    for x, y in anchors:
+        probe = Point(x, y).buffer(tolerance_mm)
+        indexes = _query_indexes(pad_tree, probe)
+        if not indexes:
+            continue
+        nearest = min(indexes, key=lambda index: math.dist((x, y), pad_coords[index]))
+        dx = pad_coords[nearest][0] - x
+        dy = pad_coords[nearest][1] - y
+        if math.hypot(dx, dy) > tolerance_mm:
+            continue
+        votes.setdefault((round(dx / grid), round(dy / grid)), []).append((dx, dy))
+    if not votes:
+        return None
+    members = max(votes.values(), key=len)
+    if len(members) < max(2, int(len(placements) * 0.5)):
+        return None
+    return (
+        sum(vector[0] for vector in members) / len(members),
+        sum(vector[1] for vector in members) / len(members),
+    )
+
+
 def align_placements(
     placements: Sequence[PlacementEntry],
     pads: Sequence[PadTarget],
@@ -524,7 +594,20 @@ def align_placements(
     candidates: list[AlignmentCandidate] = []
 
     for rotation_deg, mirror_x in product(rotations, mirror_options):
-        offsets: list[tuple[float, float]] = []
+        offsets: list[tuple[str, tuple[float, float]]] = []
+        anchored = _anchor_offset(
+            placement_list,
+            pad_list,
+            rotation_deg=rotation_deg,
+            mirror_x=mirror_x,
+            tolerance_mm=tolerance_mm,
+        )
+        if (
+            anchored is not None
+            and abs(anchored[0]) <= search_offset_mm
+            and abs(anchored[1]) <= search_offset_mm
+        ):
+            offsets.append(("anchor", anchored))
         voted = _voted_offset(
             placement_list,
             pad_list,
@@ -533,32 +616,42 @@ def align_placements(
             tolerance_mm=tolerance_mm,
         )
         if voted is not None and abs(voted[0]) <= search_offset_mm and abs(voted[1]) <= search_offset_mm:
-            offsets.append(voted)
+            offsets.append(("vote", voted))
         offsets.append(
-            _centroid_offset(placement_list, pad_list, rotation_deg=rotation_deg, mirror_x=mirror_x)
+            (
+                "centroid",
+                _centroid_offset(
+                    placement_list, pad_list, rotation_deg=rotation_deg, mirror_x=mirror_x
+                ),
+            )
         )
         offsets.append(
-            _bbox_offset(placement_list, pad_list, rotation_deg=rotation_deg, mirror_x=mirror_x)
+            (
+                "bbox",
+                _bbox_offset(
+                    placement_list, pad_list, rotation_deg=rotation_deg, mirror_x=mirror_x
+                ),
+            )
         )
-        offsets.append((0.0, 0.0))
+        offsets.append(("zero", (0.0, 0.0)))
 
         seen: set[tuple[int, int]] = set()
-        for dx, dy in offsets:
+        for source, (dx, dy) in offsets:
             key = (round(dx * 100), round(dy * 100))
             if key in seen:
                 continue
             seen.add(key)
             if abs(dx) > search_offset_mm or abs(dy) > search_offset_mm:
                 continue
-            candidates.append(
-                _score(
-                    placement_list,
-                    pad_list,
-                    tree,
-                    AlignTransform(rotation_deg=rotation_deg, mirror_x=mirror_x, dx=dx, dy=dy),
-                    tolerance_mm,
-                )
+            candidate = _score(
+                placement_list,
+                pad_list,
+                tree,
+                AlignTransform(rotation_deg=rotation_deg, mirror_x=mirror_x, dx=dx, dy=dy),
+                tolerance_mm,
             )
+            candidate.offset_source = source
+            candidates.append(candidate)
 
     candidates.sort(key=lambda candidate: candidate.score_key(), reverse=True)
     best = candidates[0]

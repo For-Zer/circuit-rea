@@ -479,13 +479,37 @@ class TestRealPackage:
 
     def test_three_gerber_zips_are_distinct_geometry_sets(self) -> None:
         """The real export ships three zips; two are the same board, one a test board."""
+        package = discover_package(REAL_EXPORT, keep_temp=True)
+        try:
+            sets = package.geometry_packages()
+            assert len(sets) == 3
+            chosen = package.pick_geometry_package()
+            assert chosen[0] is not None
+            # The chosen set must be one that contains the placements.
+            assert package._containment_score(chosen[2]) == len(package.placements)
+        finally:
+            package.close()
+
+    def test_archives_are_unpacked_into_scratch_not_beside_the_input(self) -> None:
+        """A production package is an input: ingesting it must not write next to it."""
+        before = {item.name for item in REAL_EXPORT.iterdir()}
         package = discover_package(REAL_EXPORT)
-        sets = package.geometry_packages()
-        assert len(sets) == 3
-        chosen = package.pick_geometry_package()
-        assert chosen[0] is not None
-        # The chosen set must be one that contains the placements.
-        assert package._containment_score(chosen[2]) == len(package.placements)
+        try:
+            after = {item.name for item in REAL_EXPORT.iterdir()}
+            assert after == before
+            assert package.temp_dirs, "extraction should have used a scratch directory"
+            for directory in package.temp_dirs:
+                assert REAL_EXPORT.resolve() not in Path(directory).resolve().parents
+        finally:
+            package.close()
+
+    def test_close_removes_the_scratch_directories(self) -> None:
+        package = discover_package(REAL_EXPORT, keep_temp=True)
+        directories = [Path(item) for item in package.metadata["temp_dirs"]]
+        assert directories
+        assert all(item.exists() for item in directories)
+        package.close()
+        assert not any(item.exists() for item in directories)
 
     def test_no_warnings_on_real_package(self) -> None:
         package = discover_package(REAL_EXPORT)

@@ -253,9 +253,9 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
   .pad.dim { fill: #30363d; }
   .pad-net { fill: var(--hl); opacity: .55; pointer-events: none; }
   .copper { fill: none; pointer-events: none; }
-  .copper.top { stroke: #1f6feb; stroke-width: 4; opacity: .85; }
-  .copper.bottom { stroke: #8957e5; stroke-width: 4; opacity: .85; }
-  .outline { fill: none; stroke: #f0883e; stroke-width: 8; }
+  .copper.top { fill: #1f6feb; fill-opacity: .28; stroke: #1f6feb; stroke-width: 30; }
+  .copper.bottom { fill: #8957e5; fill-opacity: .24; stroke: #8957e5; stroke-width: 30; }
+  .outline { fill: none; stroke: #f0883e; stroke-width: 90; }
   .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
   #empty { color: var(--muted); font-size: 12px; }
 </style>
