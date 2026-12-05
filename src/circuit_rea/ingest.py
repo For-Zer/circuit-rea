@@ -301,32 +301,64 @@ class ManufacturingPackage:
         return packages
 
     def pick_geometry_package(self) -> tuple[Path, Path | None, Path | None]:
-        """Choose the geometry set whose extent best contains the placements.
+        """Choose the most self-consistent geometry set in the package.
 
         A renamed copy of a *different* board is a real hazard: it has the same file names
-        and a plausible outline, but the placements fall outside it.  The chosen set is the
-        one whose outline contains the most placement points, with directory order as the
-        tie-break.  Returns ``(top_copper, bottom_copper, outline)``.
+        and a plausible outline, but the placements fall outside it.  Two independent
+        signals are scored, because outline containment alone cannot separate candidates
+        whose outlines are identical:
+
+        1. how many placement points the outline contains;
+        2. how many copper pads actually touch a trace on the top layer — a Gerber set whose
+           tracks live in a different coordinate frame from its own pads is internally
+           inconsistent and cannot yield a trustworthy physical netlist.
+
+        Returns ``(top_copper, bottom_copper, outline)`` for the best-scoring set.
         """
         candidates = self.geometry_packages()
         if not candidates:
             raise PackageIngestError(f"package {self.root} has no Gerber geometry")
-        if len(candidates) == 1 or not self.placements:
+        if len(candidates) == 1:
             chosen = candidates[0]
-            return (
-                chosen["top_copper"],
-                chosen["bottom_copper"],
-                chosen["outline"],
-            )
+            return (chosen["top_copper"], chosen["bottom_copper"], chosen["outline"])
 
-        best_score = -1
+        best_key = (-1, -1.0)
         best = candidates[0]
         for candidate in candidates:
-            score = self._containment_score(candidate["outline"])
-            if score > best_score:
-                best_score = score
+            containment = self._containment_score(candidate["outline"])
+            connectivity = self._track_pad_consistency(candidate["top_copper"])
+            key = (containment, connectivity)
+            if key > best_key:
+                best_key = key
                 best = candidate
         return (best["top_copper"], best["bottom_copper"], best["outline"])
+
+    def _track_pad_consistency(self, top_path: Path | None) -> float:
+        """Fraction of top-layer pads that have a trace passing within 1 mm.
+
+        This is the internal-consistency test: on a real board most pads are trace-connected
+        on the top layer or reached by a via, so a healthy layer scores high.  A layer whose
+        tracks were exported in a different frame scores low, and picking it would weld the
+        whole board into a single copper island.
+        """
+        if top_path is None:
+            return -1.0
+        from eda_core.geometry.gerber_parser import parse_gerber_file
+        from shapely.geometry import Point
+        from shapely.strtree import STRtree
+
+        layer = parse_gerber_file(top_path)
+        if not layer.flashes:
+            return -1.0
+        if not layer.strokes:
+            return 0.0
+        tree = STRtree([line for _code, _width, line in layer.strokes])
+        hits = sum(
+            1
+            for _code, x, y, _geometry in layer.flashes
+            if len(tree.query(Point(x, y).buffer(1.0))) > 0
+        )
+        return hits / len(layer.flashes)
 
     def _containment_score(self, outline_path: Path | None) -> int:
         """How many placements fall inside ``outline_path``'s bounding box."""

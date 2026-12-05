@@ -1,0 +1,255 @@
+"""Command-line entry point: ``python -m circuit_rea analyze``.
+
+Typical use on a real package::
+
+    python -m circuit_rea analyze \
+        --prod-dir C:/Users/Admin/Documents/LCEDA-Pro/projects/呼吸灯板-555/export \
+        --out output/555 \
+        --truth-eprj3 C:/Users/Admin/Documents/LCEDA-Pro/projects/呼吸灯板-555/呼吸灯板-555.eprj3
+
+It writes a JSON report (alignment, both netlists, F1 against the schematic, warnings) and a
+single-file interactive HTML viewer, and exits non-zero when the acceptance thresholds are
+not met so a CI job or a reviewer can gate on it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from .ingest import PackageIngestError, discover_package
+from .reconstruct import (
+    ReconstructionResult,
+    reconstruct_from_package,
+    score_against_schematic,
+)
+from .viewer import build_viewer_data, write_viewer
+
+__all__ = ["main", "analyze"]
+
+#: Acceptance thresholds from the project's MVP definition.
+MIN_PAD_MATCH_RATE = 0.95
+
+
+def _viewer_outline(result: ReconstructionResult) -> Any:
+    """Trace the board outline for the viewer, if the package carries one."""
+    from eda_core.geometry.gerber_parser import parse_gerber_file
+
+    try:
+        _top, _bottom, outline_path = result.package.pick_geometry_package()
+    except PackageIngestError:
+        return None
+    if outline_path is None:
+        return None
+    layer = parse_gerber_file(outline_path)
+    return layer.centerline_outline() or layer.outline_polygon()
+
+
+def _viewer_copper(result: ReconstructionResult) -> dict[str, list[Any]]:
+    """Copper geometry per layer, clipped to the board, for the viewer background."""
+    from eda_core.geometry.gerber_parser import parse_gerber_file
+
+    from .reconstruct import clip_layer_to_outline, keep_pad_connected_copper
+
+    try:
+        top_path, bottom_path, outline_path = result.package.pick_geometry_package()
+    except PackageIngestError:
+        return {}
+    outline = _viewer_outline(result)
+    copper: dict[str, list[Any]] = {}
+    for name, path in (("TOP", top_path), ("BOTTOM", bottom_path)):
+        if path is None:
+            continue
+        layer = parse_gerber_file(path)
+        if outline is not None and not outline.is_empty:
+            layer = clip_layer_to_outline(layer, outline)
+            layer = keep_pad_connected_copper(layer)
+        copper[name] = layer.usable_geometry()
+    return copper
+
+
+def analyze(
+    prod_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    truth_eprj3: str | Path | None = None,
+    truth_json: str | Path | None = None,
+    tolerance_mm: float = 0.5,
+    title: str | None = None,
+    build_geometry: bool = True,
+) -> tuple[dict[str, Any], Path]:
+    """Run the full analysis and write the report + viewer.
+
+    ``truth_eprj3`` exports the ground-truth netlist through the live CLI (requires the
+    JLCEDA Pro desktop app); ``truth_json`` reads an already-exported netlist so the pipeline
+    is usable offline.  Returns ``(report, viewer_path)``.
+    """
+    package = discover_package(prod_dir)
+    result = reconstruct_from_package(
+        package, tolerance_mm=tolerance_mm, build_geometry=build_geometry
+    )
+
+    truth_graph = None
+    truth_source: str | None = None
+    truth_error: str | None = None
+    if truth_eprj3 is not None:
+        try:
+            from eda_core.cli import EdaCliClient
+            from eda_core.netlist import export_netlist_from_project
+
+            cli = EdaCliClient.detect()
+            truth_graph = export_netlist_from_project(cli, str(truth_eprj3))
+            truth_source = f"eprj3:{truth_eprj3}"
+        except Exception as exc:  # noqa: BLE001 - a truth failure must not lose the analysis
+            truth_error = f"{type(exc).__name__}: {exc}"
+    elif truth_json is not None:
+        from eda_core.netlist import parse_jlceda_netlist
+
+        path = Path(truth_json)
+        truth_graph = parse_jlceda_netlist(path.read_text(encoding="utf-8"))
+        truth_source = f"json:{path}"
+
+    authoritative_report = None
+    geometry_report = None
+    if truth_graph is not None:
+        authoritative_report = score_against_schematic(result.netlist, truth_graph)
+        if result.geometry is not None:
+            geometry_report = score_against_schematic(result.geometry, truth_graph)
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    viewer_data = build_viewer_data(
+        result.netlist,
+        title=title or f"CircuitREA · {Path(prod_dir).name}",
+        outline=_viewer_outline(result),
+        copper=_viewer_copper(result),
+    )
+    viewer_path = write_viewer(viewer_data, out_path / "viewer.html")
+
+    report: dict[str, Any] = {
+        "package": {
+            "root": str(Path(prod_dir)).replace("\\", "/"),
+            "files": [item.to_dict() for item in package.files],
+            "bom_count": len(package.bom),
+            "placement_count": len(package.placements),
+            "warnings": list(package.warnings),
+        },
+        "alignment": result.alignment.to_dict(),
+        "pad_match_rate": round(result.alignment.match_rate, 6),
+        "netlist": result.netlist.to_dict(),
+        "geometry_netlist": result.geometry.to_dict() if result.geometry else None,
+        "cross_check": result.cross_check.to_dict() if result.cross_check else None,
+        "truth": {
+            "source": truth_source,
+            "error": truth_error,
+            "against_authoritative": authoritative_report.to_dict() if authoritative_report else None,
+            "against_geometry": geometry_report.to_dict() if geometry_report else None,
+        },
+        "warnings": list(result.warnings),
+        "viewer": str(viewer_path).replace("\\", "/"),
+        "acceptance": {
+            "pad_match_rate_ok": result.alignment.match_rate >= MIN_PAD_MATCH_RATE,
+            "required_pad_match_rate": MIN_PAD_MATCH_RATE,
+            "f1_ok": bool(
+                authoritative_report is not None
+                and authoritative_report.f1 >= 1.0 - 1e-9
+            )
+            if authoritative_report is not None
+            else None,
+            "f1_required": 1.0,
+        },
+    }
+    report_path = out_path / "report.json"
+    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    report["report_path"] = str(report_path).replace("\\", "/")
+    return report, viewer_path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="python -m circuit_rea",
+        description="Reconstruct a physical netlist from a manufacturing package.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    analyze_cmd = sub.add_parser("analyze", help="run the full analysis on a package")
+    analyze_cmd.add_argument("--prod-dir", required=True, help="production package directory")
+    analyze_cmd.add_argument("--out", required=True, help="output directory")
+    analyze_cmd.add_argument(
+        "--truth-eprj3",
+        default=None,
+        help="project .eprj3 to export the ground-truth netlist from (needs the desktop app)",
+    )
+    analyze_cmd.add_argument(
+        "--truth-json", default=None, help="already-exported JLCEDA netlist JSON (offline)"
+    )
+    analyze_cmd.add_argument("--tolerance-mm", type=float, default=0.5)
+    analyze_cmd.add_argument("--title", default=None)
+    analyze_cmd.add_argument(
+        "--no-geometry",
+        action="store_true",
+        help="skip the geometric netlist (faster, but no cross-check)",
+    )
+
+    args = parser.parse_args(argv)
+    if args.command != "analyze":  # pragma: no cover - argparse guarantees the subcommand
+        parser.error(f"unknown command {args.command!r}")
+
+    try:
+        report, viewer_path = analyze(
+            args.prod_dir,
+            args.out,
+            truth_eprj3=args.truth_eprj3,
+            truth_json=args.truth_json,
+            tolerance_mm=args.tolerance_mm,
+            title=args.title,
+            build_geometry=not args.no_geometry,
+        )
+    except PackageIngestError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    alignment = report["alignment"]
+    netlist = report["netlist"]
+    truth = report["truth"]
+    acceptance = report["acceptance"]
+
+    print(f"package           : {report['package']['root']}")
+    print(f"placements        : {report['package']['placement_count']}")
+    print(f"pad match rate    : {report['pad_match_rate']:.1%} "
+          f"({alignment['matched']}/{alignment['total']})")
+    print(f"transform         : {alignment['description']}")
+    print(f"netlist           : {netlist['origin']} — "
+          f"{len(netlist['components'])} components, {netlist['pad_count']} pads")
+    if report["geometry_netlist"]:
+        geometry = report["geometry_netlist"]
+        print(f"geometry netlist  : {len(geometry['components'])} components, "
+              f"{geometry['pad_count']} pads")
+    if report["cross_check"]:
+        cross = report["cross_check"]
+        print(f"cross-check F1    : {cross['f1']:.4f} "
+              f"(P={cross['precision']:.4f} R={cross['recall']:.4f})")
+    if truth["source"]:
+        against = truth["against_authoritative"] or {}
+        print(f"truth source      : {truth['source']}")
+        print(f"F1 vs schematic   : {against.get('f1', float('nan')):.4f} "
+              f"(P={against.get('precision', 0):.4f} R={against.get('recall', 0):.4f})")
+        print(f"missing / extra   : {len(against.get('missing_connections', []))} / "
+              f"{len(against.get('extra_connections', []))}")
+    elif truth["error"]:
+        print(f"truth error       : {truth['error']}")
+    print(f"viewer            : {viewer_path}")
+    print(f"report            : {report['report_path']}")
+
+    ok = acceptance["pad_match_rate_ok"] and (acceptance["f1_ok"] is not False)
+    if truth["error"]:
+        ok = ok and acceptance["f1_ok"] is None
+    print(f"\nRESULT: {'PASS' if ok else 'FAIL'}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

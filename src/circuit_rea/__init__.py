@@ -24,6 +24,23 @@ from .ingest import (
     read_tabular,
 )
 from .pads import assign_pads_to_designators, pads_from_layer
+from .reconstruct import (
+    PhysicalComponent,
+    PhysicalNetlist,
+    PhysicalPad,
+    ReconstructionResult,
+    align_probe_to_gerber,
+    build_netlist_from_test_points,
+    build_physical_netlist,
+    clip_layer_to_outline,
+    infer_pin_numbers,
+    keep_pad_connected_copper,
+    load_test_point_data,
+    parse_test_point_netlist,
+    reconstruct_from_package,
+    score_against_schematic,
+)
+from .viewer import ViewerData, build_viewer_data, render_viewer_html, write_viewer
 
 __version__ = "0.1.0"
 
@@ -37,16 +54,34 @@ __all__ = [
     "PackageFile",
     "PackageIngestError",
     "PadTarget",
+    "PhysicalComponent",
+    "PhysicalNetlist",
+    "PhysicalPad",
     "PlacementEntry",
+    "ReconstructionResult",
+    "ViewerData",
     "align_placements",
+    "align_probe_to_gerber",
     "assign_pads_to_designators",
+    "build_netlist_from_test_points",
+    "build_physical_netlist",
+    "build_viewer_data",
     "classify_text",
+    "clip_layer_to_outline",
     "discover_package",
     "footprint_radius_mm",
+    "infer_pin_numbers",
+    "keep_pad_connected_copper",
+    "load_test_point_data",
     "pads_from_layer",
     "parse_bom",
     "parse_cpl",
     "parse_length_mm",
+    "parse_test_point_netlist",
     "read_tabular",
+    "reconstruct_from_package",
+    "render_viewer_html",
+    "score_against_schematic",
     "transform_point",
+    "write_viewer",
 ]
