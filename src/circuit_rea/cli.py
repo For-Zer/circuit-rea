@@ -88,12 +88,20 @@ def analyze(
     title: str | None = None,
     probe_mode: str = "cross_check",
     build_geometry: bool = True,
+    rebuild_sch: bool = False,
+    explain: bool = False,
+    rebuild_project_root: str | Path = "C:/Users/Admin/Documents/LCEDA-Pro/projects",
 ) -> tuple[dict[str, Any], Path]:
     """Run the full analysis and write the report + viewer.
 
     ``truth_eprj3`` exports the ground-truth netlist through the live CLI (requires the
     JLCEDA Pro desktop app); ``truth_json`` reads an already-exported netlist so the pipeline
     is usable offline.  Returns ``(report, viewer_path)``.
+
+    ``rebuild_sch`` materialises the reconstructed netlist as a real editable ``.eprj3`` schematic
+    and round-trips it: the project is closed, reopened from disk, its netlist exported and scored
+    against the input.  ``explain`` writes the evidence-checked module/net explanation.  Both are
+    opt-in because they are the slow, editor- and model-touching parts of the pipeline.
     """
     package = discover_package(prod_dir, keep_temp=True)
     try:
@@ -187,11 +195,71 @@ def analyze(
             },
         }
         report_path = out_path / "report.json"
+
+        # Optional: rebuild the schematic (editor round trip) and/or write the explanation.
+        if rebuild_sch or explain:
+            report["extras"] = _run_extras(
+                result.netlist,
+                out_path,
+                rebuild_sch=rebuild_sch,
+                explain=explain,
+                project_root=rebuild_project_root,
+            )
+            if rebuild_sch:
+                rebuilt = report["extras"].get("schematic") or {}
+                report["acceptance"]["sch_f1"] = rebuilt.get("f1")
+                report["acceptance"]["sch_f1_ok"] = rebuilt.get("f1") == 1.0
+
         report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
         report["report_path"] = str(report_path).replace("\\", "/")
         return report, viewer_path
     finally:
         package.close()
+
+
+def _run_extras(
+    netlist: Any,
+    out_path: Path,
+    *,
+    rebuild_sch: bool,
+    explain: bool,
+    project_root: str | Path,
+) -> dict[str, Any]:
+    """Run the opt-in editor round trip and the explanation, each recorded separately.
+
+    A failure in one of them must not destroy the base analysis: the report is the product, and these
+    are additions to it.  Each error is recorded under its own key instead of bubbling out.
+    """
+    extras: dict[str, Any] = {}
+
+    if rebuild_sch:
+        from .sch_builder import build_and_verify_schematic, write_build_report
+
+        try:
+            built = build_and_verify_schematic(netlist, project_root=project_root)
+            write_build_report(built, out_path / "schematic_rebuild.json")
+            extras["schematic"] = built.to_dict()
+            extras["schematic"]["report"] = str(out_path / "schematic_rebuild.json").replace(
+                "\\", "/"
+            )
+        except Exception as exc:  # noqa: BLE001 - recorded, never fatal to the analysis
+            extras["schematic"] = {
+                "error": f"{type(exc).__name__}: {exc}",
+                "f1": None,
+            }
+
+    if explain:
+        from .ai_explain import generate_explanation, write_explanation
+
+        try:
+            explanation = generate_explanation(netlist)
+            path = write_explanation(explanation, out_path / "explain.json")
+            extras["explain"] = explanation.to_dict()
+            extras["explain"]["path"] = str(path).replace("\\", "/")
+        except Exception as exc:  # noqa: BLE001 - recorded, never fatal to the analysis
+            extras["explain"] = {"error": f"{type(exc).__name__}: {exc}"}
+
+    return extras
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -229,6 +297,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="skip the geometric reconstruction (debugging aid; not the product path)",
     )
+    analyze_cmd.add_argument(
+        "--rebuild-sch",
+        action="store_true",
+        help=(
+            "rebuild an editable .eprj3 schematic from the reconstructed netlist and verify it by "
+            "reopening the project from disk and scoring netlist F1 (needs the desktop app)"
+        ),
+    )
+    analyze_cmd.add_argument(
+        "--explain",
+        action="store_true",
+        help="write an evidence-checked functional-module and net-naming explanation (explain.json)",
+    )
+    analyze_cmd.add_argument(
+        "--project-root",
+        default="C:/Users/Admin/Documents/LCEDA-Pro/projects",
+        help="editor project root used when --rebuild-sch creates the rebuilt project",
+    )
 
     args = parser.parse_args(argv)
     if args.command != "analyze":  # pragma: no cover - argparse guarantees the subcommand
@@ -244,6 +330,9 @@ def main(argv: list[str] | None = None) -> int:
             title=args.title,
             probe_mode=args.probe.replace("-", "_"),
             build_geometry=not args.no_geometry,
+            rebuild_sch=args.rebuild_sch,
+            explain=args.explain,
+            rebuild_project_root=args.project_root,
         )
     except PackageIngestError as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -253,6 +342,7 @@ def main(argv: list[str] | None = None) -> int:
     netlist = report["netlist"]
     truth = report["truth"]
     acceptance = report["acceptance"]
+    rebuild_sch_requested = bool(getattr(args, "rebuild_sch", False))
 
     print(f"package           : {report['package']['root']}")
     print(f"method            : {report['method']['primary_path']} "
@@ -279,9 +369,36 @@ def main(argv: list[str] | None = None) -> int:
     print(f"viewer            : {viewer_path}")
     print(f"report            : {report['report_path']}")
 
+    extras = report.get("extras") or {}
+    if "schematic" in extras:
+        rebuilt = extras["schematic"]
+        if rebuilt.get("error"):
+            print(f"schematic rebuild : FAILED — {rebuilt['error']}")
+        else:
+            print(f"schematic rebuild : {rebuilt['eprj3_path']}")
+            print(f"  placed/wired    : {len(rebuilt['placed'])} part(s), "
+                  f"{rebuilt['wire_segments']} wire(s), {rebuilt['net_labels']} named net(s)")
+            print(f"  reopen netlist  : F1={rebuilt['f1']:.4f} "
+                  f"(P={(rebuilt['f1_detail'] or {}).get('precision', 0):.4f} "
+                  f"R={(rebuilt['f1_detail'] or {}).get('recall', 0):.4f})")
+    if "explain" in extras:
+        explanation = extras["explain"]
+        if explanation.get("error"):
+            print(f"explanation       : FAILED — {explanation['error']}")
+        else:
+            validation = explanation.get("validation") or {}
+            print(f"explanation       : {len(explanation['modules'])} module(s), "
+                  f"{len(explanation['net_names'])} named net(s) "
+                  f"[{explanation['source']}] -> {explanation['path']}")
+            print(f"  evidence check  : kept {validation.get('kept')}, "
+                  f"dropped {len(validation.get('dropped', {}).get('modules', []))} module(s) / "
+                  f"{len(validation.get('dropped', {}).get('net_names', []))} net name(s)")
+
     ok = acceptance["pad_match_rate_ok"] and (acceptance["f1_ok"] is not False)
     if truth["error"]:
         ok = ok and acceptance["f1_ok"] is None
+    if rebuild_sch_requested:
+        ok = ok and (report["acceptance"].get("sch_f1") == 1.0)
     print(f"\nRESULT: {'PASS' if ok else 'FAIL'}")
     return 0 if ok else 1
 
