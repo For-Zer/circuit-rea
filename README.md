@@ -64,6 +64,28 @@ python -m circuit_rea analyze --prod-dir <包目录> --out <输出目录> `
 - `scripts/export_board_package.py`：导出 Gerber + 钻孔 + BOM + CPL + 真值网表（显式关闭飞针文件）；
 - `scripts/capture_pad_truth.py`：采集编辑器侧的 pad→net 数据，用于核对残余差异的归属。
 
+## 重建可编辑原理图与证据链解析
+
+```powershell
+# 把物理网表重建为真实可编辑的 .eprj3 原理图，并做「关会话→从磁盘重开→导出网表」的闭环验收
+python -m circuit_rea analyze --prod-dir tests/data/quickstart_export --out output/quickstart --rebuild-sch
+
+# 同时输出证据链校验过的功能模块分区与网络命名（explain.json）
+python -m circuit_rea analyze --prod-dir tests/data/quickstart_export --out output/quickstart --rebuild-sch --explain
+```
+
+重建器（`src/circuit_rea/sch_builder.py`）按功能分区摆放器件、为每个网络画一条**真实导线**（并标注网络名），
+并在写完 `waitForPersistReady` + `waitForAllDocsConsistent` 双屏障后销毁会话。验收不是看图，而是把工程
+**从磁盘重新打开**再导出网表，与输入物理网表比对：`--rebuild-sch` 会把退出码卡在 `sch_f1 == 1.0` 上。
+
+交付样例工程：`C:/Users/Admin/Documents/LCEDA-Pro/projects/crea-demo-quickstart`（官方快速入门板，33 器件 /
+20 网络 / 216 段导线，重开实测 `F1 = 1.0000`）。测试期间创建的临时工程使用 `crea-test-` 前缀，
+由 `tests/conftest.py` 在 teardown 自动删除，且带「必须是项目根目录直接子目录」与保护名单两道护栏。
+
+解析器（`src/circuit_rea/ai_explain.py`）复用 `eda_core.eval.LlmAdapter`（不内置任何 API Key，无 Adapter 时
+走确定性启发式）。每条结论强制携带 `evidence_pins` / `evidence_nets`，程序侧逐条比对物理网表：
+引用了不存在的器件 / 引脚 / 网络的结论一律剔除并记入 `validation.dropped`，因此模型无法凭空造结论。
+
 ## 共享底座接入
 
 本项目复用 `eda-core`（本地同级目录 `../eda-core`）的以下能力，开发期为可编辑依赖：
